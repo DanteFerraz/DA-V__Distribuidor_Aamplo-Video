@@ -175,6 +175,9 @@ class UpdateConsentDialog(QDialog):
                 download_url=self.info.download_url,
                 asset_name=self.info.asset_name,
                 on_progress=_progress,
+                expected_sha256=getattr(self.info, "expected_sha256", ""),
+                checksums_url=getattr(self.info, "checksums_url", ""),
+                require_checksum=True,
             )
             if res.is_success and res.value:
                 self.download_finished_signal.emit(res.value)

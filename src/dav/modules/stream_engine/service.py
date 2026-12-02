@@ -43,11 +43,13 @@ from src.dav.kernel.contracts import (
     EVENT_CLIENT_KEYBOARD_PROFILE,
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
+    EVENT_PEER_APPROVAL_REQUEST,
     EVENT_REMOTE_CLIPBOARD,
     EVENT_REMOTE_FILE_STATUS,
     EVENT_REMOTE_INPUT_METRICS,
     EVENT_REMOTE_PERM_CHANGED,
     EVENT_REMOTE_SHELL_OUTPUT,
+    EVENT_SECURITY_LOCKOUT,
     EVENT_STREAM_ROUTE_LOCKED,
     EVENT_STREAM_STATS,
     EVENT_STREAM_STOPPED,
@@ -303,6 +305,10 @@ class StreamEngineService:
                 self.bus.publish(EVENT_GAMEPAD_RUMBLE_ACK, payload)
             elif kind == "client_kb_profile":
                 self.bus.publish(EVENT_CLIENT_KEYBOARD_PROFILE, payload)
+            elif kind == "peer_approval_request":
+                self.bus.publish(EVENT_PEER_APPROVAL_REQUEST, payload)
+            elif kind == "security_lockout":
+                self.bus.publish(EVENT_SECURITY_LOCKOUT, payload)
 
         eff_perms = initial_permissions if initial_permissions is not None else self._remote_perms.to_dict()
         sender = SenderWorker(
@@ -327,7 +333,7 @@ class StreamEngineService:
         self._sender = sender
         self._current_role = "sender"
 
-        logger.info(f"[StreamEngine] Transmissor iniciado com sucesso (PIN: {pin}, porta: {port})")
+        logger.info(f"[StreamEngine] Transmissor iniciado com sucesso (porta: {port})")
         return ServiceResult.ok({
             "role": "sender",
             "pin": pin,
@@ -421,7 +427,7 @@ class StreamEngineService:
         self._receiver = receiver
         self._current_role = "receiver"
 
-        logger.info(f"[StreamEngine] Receptor iniciado com sucesso (PIN: {pin}, porta: {port})")
+        logger.info(f"[StreamEngine] Receptor iniciado com sucesso (porta: {port})")
         return ServiceResult.ok({
             "role": "receiver",
             "pin": pin,
@@ -489,6 +495,7 @@ class StreamEngineService:
         on_p2p_event: Optional[Callable] = None,
         on_log: Optional[Callable] = None,
         audio_enabled: bool = True,
+        require_host_approval: bool = False,
     ) -> bool:
         self._user_sender_stats_callback = on_sender_stats or (lambda *a: None)
         self._user_p2p_event_callback = on_p2p_event
@@ -535,6 +542,7 @@ class StreamEngineService:
                 bind_port,
                 audio_enabled,
                 self._remote_perms.to_dict(),
+                require_host_approval,
             ),
         )
         self._sender_process.start()
@@ -591,6 +599,10 @@ class StreamEngineService:
                         self.bus.publish(EVENT_GAMEPAD_RUMBLE_ACK, evt[1])
                     elif evt[0] == "CLIENT_KB_PROFILE":
                         self.bus.publish(EVENT_CLIENT_KEYBOARD_PROFILE, evt[1])
+                    elif evt[0] == "PEER_APPROVAL_REQUEST":
+                        self.bus.publish(EVENT_PEER_APPROVAL_REQUEST, evt[1])
+                    elif evt[0] == "SECURITY_LOCKOUT":
+                        self.bus.publish(EVENT_SECURITY_LOCKOUT, evt[1])
                     elif evt[0] == "log":
                         if self._user_log_callback:
                             try:
@@ -756,10 +768,13 @@ class StreamEngineService:
 
         relay_addr: Optional[Tuple[str, int]] = None
         relay_http_url: Optional[str] = None
+        relay_token: str = ""
         if relay_info and relay_info.get("host") and relay_info.get("port"):
             relay_addr = (str(relay_info["host"]), int(relay_info["port"]))
             if relay_info.get("http_base_url"):
                 relay_http_url = str(relay_info["http_base_url"])
+            if relay_info.get("token"):
+                relay_token = str(relay_info["token"]).strip()
 
         def _on_route_locked(ip: str, p: int, mode_tag: str) -> None:
             self._active_route = {"ip": ip, "port": p, "mode": mode_tag}
@@ -815,6 +830,7 @@ class StreamEngineService:
             candidates=candidates,
             relay_addr=relay_addr,
             relay_http_base_url=relay_http_url,
+            relay_token=relay_token,
             on_encoded_frame=on_frame_ready,
             on_audio=_on_audio,
             on_route_locked=_on_route_locked,
@@ -860,12 +876,44 @@ class StreamEngineService:
     def get_peer_remote_permissions(self) -> Dict[str, bool]:
         return self._peer_remote_perms.to_dict()
 
+    def approve_peer(self, peer_id: str) -> bool:
+        if self._sender is not None:
+            return self._sender.approve_peer(peer_id)
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("APPROVE_PEER", str(peer_id)))
+                return True
+            except Exception:
+                return False
+        return False
+
+    def reject_peer(self, peer_id: str, block_ip: bool = False) -> bool:
+        if self._sender is not None:
+            return self._sender.reject_peer(peer_id, block_ip=block_ip)
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("REJECT_PEER", str(peer_id), bool(block_ip)))
+                return True
+            except Exception:
+                return False
+        return False
+
+    def notify_local_host_activity(self, pause_sec: float = 2.0) -> None:
+        if self._sender is not None:
+            self._sender.security_gate.notify_local_host_activity(pause_sec=pause_sec)
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("HOST_ACTIVITY_OVERRIDE", float(pause_sec)))
+            except Exception:
+                pass
+
     def panic_revoke_remote(self) -> Dict[str, bool]:
         self._remote_perms.allow_input = False
         self._remote_perms.allow_gamepad = False
         self._remote_perms.allow_clipboard = False
         self._remote_perms.allow_files = False
         self._remote_perms.allow_shell = False
+        self._remote_perms.admin_elevated = False
         snap = self._remote_perms.to_dict()
         if self._sender is not None:
             snap = self._sender.panic_revoke_remote()

@@ -568,8 +568,19 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
             endpoint_info={"local_ip": "127.0.0.1", "local_port": 9000, "public_ip": "127.0.0.1", "public_port": 9000, "nat_type": "local", "candidates": []},
         )
         assert reg is not None
+        s_relay_tok = str(reg.get("relay_token") or (reg.get("relay") or {}).get("token") or "")
+        assert s_relay_tok
 
-        # A. Teste Blind Relay HTTP-Stream (atravessa firewall que bloqueia 100% do UDP)
+        res_rx = p2p.resolve_receiver_target(
+            pin="909-808",
+            local_port=9002,
+            endpoint_info={"local_ip": "127.0.0.1", "local_port": 9002, "public_ip": "127.0.0.1", "public_port": 9002, "nat_type": "local", "candidates": []},
+        )
+        assert res_rx is not None
+        r_relay_tok = str(res_rx.get("relay_token") or (res_rx.get("relay") or {}).get("token") or "")
+        assert r_relay_tok
+
+        # A. Teste Blind Relay HTTP-Stream autenticado (atravessa firewall que bloqueia 100% do UDP)
         s_ready = threading.Event()
         r_ready = threading.Event()
         rel_s = HttpTunnelRelayClient(
@@ -578,6 +589,7 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
             role="S",
             on_packet_rx=lambda b: tx_http_pkts.append(b),
             on_connected=s_ready.set,
+            relay_token=s_relay_tok,
         )
         rel_r = HttpTunnelRelayClient(
             base_url=f"http://127.0.0.1:{http_port}",
@@ -585,6 +597,7 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
             role="R",
             on_packet_rx=lambda b: rx_http_pkts.append(b),
             on_connected=r_ready.set,
+            relay_token=r_relay_tok,
         )
         rel_s.start()
         rel_r.start()
@@ -599,7 +612,7 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
         assert b"ENC_VIDEO_FRAME_001" in rx_http_pkts
         assert b"ENC_INPUT_GAMEPAD_001" in tx_http_pkts
 
-        # B. Teste Blind Relay UDP Cross-Family: Sender IPv4 (127.0.0.1) <-> Receiver IPv6 (::1)
+        # B. Teste Blind Relay UDP Cross-Family autenticado (DAV_RLY2): Sender IPv4 <-> Receiver IPv6
         if getattr(socket, "has_ipv6", False):
             s_v4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             r_v6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
@@ -608,18 +621,18 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
             try:
                 s_v4.bind(("127.0.0.1", 0))
                 r_v6.bind(("::1", 0))
-                s_v4.sendto(wrap_relay_packet("909808", b"S", b"BIND"), ("127.0.0.1", stun_port))
+                s_v4.sendto(wrap_relay_packet("909808", b"S", b"BIND", relay_token=s_relay_tok), ("127.0.0.1", stun_port))
                 assert s_v4.recvfrom(64)[0] in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY")
-                r_v6.sendto(wrap_relay_packet("909808", b"R", b"BIND"), ("::1", stun_port))
+                r_v6.sendto(wrap_relay_packet("909808", b"R", b"BIND", relay_token=r_relay_tok), ("::1", stun_port))
                 assert r_v6.recvfrom(64)[0] in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY")
 
                 # Envia pacote cifrado do IPv4-only -> chega no IPv6-only!
-                s_v4.sendto(wrap_relay_packet("909808", b"S", b"CROSS_FAMILY_V4_TO_V6"), ("127.0.0.1", stun_port))
+                s_v4.sendto(wrap_relay_packet("909808", b"S", b"CROSS_FAMILY_V4_TO_V6", relay_token=s_relay_tok), ("127.0.0.1", stun_port))
                 got_v6, _ = r_v6.recvfrom(128)
                 assert got_v6 == b"CROSS_FAMILY_V4_TO_V6"
 
                 # Envia retorno do IPv6-only -> chega no IPv4-only!
-                r_v6.sendto(wrap_relay_packet("909808", b"R", b"CROSS_FAMILY_V6_TO_V4"), ("::1", stun_port))
+                r_v6.sendto(wrap_relay_packet("909808", b"R", b"CROSS_FAMILY_V6_TO_V4", relay_token=r_relay_tok), ("::1", stun_port))
                 # Drena eventual DAV_RLY_PEER_READY antes do payload
                 got_v4 = b""
                 for _ in range(3):

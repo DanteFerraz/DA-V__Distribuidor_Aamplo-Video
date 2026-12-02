@@ -83,26 +83,40 @@ def main():
     from src.ui.qt_compat import QApplication
     from src.ui.main_window import DavMainWindow
 
+    import re as _re
+
     parser = argparse.ArgumentParser(description="DA-V Video Hub")
     parser.add_argument("--port", type=int, default=None, help="Porta UDP padrao para escuta do receptor")
     parser.add_argument("--target-port", type=int, default=None, help="Porta UDP alvo padrao para o transmissor")
     parser.add_argument("--auto-recv", action="store_true", help="Inicia automaticamente o receptor ao abrir")
-    parser.add_argument("--auto-send", action="store_true", help="Inicia automaticamente a transmissao ao abrir")
+    parser.add_argument("--auto-send", action="store_true", help="Inicia automaticamente a transmissao em loopback (somente dev/CI)")
     parser.add_argument("--monitor", type=int, default=1, help="Indice do monitor de origem (0=Mon1, 1=Mon2)")
     parser.add_argument("--pin", type=str, default=None, help="PIN de autenticacao compartilhado")
     parser.add_argument("--self-check", action="store_true", help="Valida inicializacao do binario empacotado e encerra")
-    parser.add_argument("uri", nargs="?", default=None, help="URI de convite direto (ex: dav://connect/415-759)")
+    parser.add_argument("--uri", type=str, default=None, help="URI de convite direto (ex: dav://connect/415-759)")
+    parser.add_argument("uri_pos", nargs="?", default=None, help="URI posicional de convite direto")
     args, _ = parser.parse_known_args()
 
+    # Blindagem Anti-RAT (CRIT-06): bloqueia inicio nao assistido de compartilhamento em binarios empacotados
+    auto_send_allowed = bool(args.auto_send) and (not getattr(sys, "frozen", False))
+    if args.auto_send and getattr(sys, "frozen", False):
+        print("[Seguranca] --auto-send e bloqueado em distribuicoes empacotadas para impedir compartilhamento nao assistido.")
+
+    raw_uri = (args.uri or args.uri_pos or "").strip()
     pin_arg = args.pin
     auto_recv_arg = args.auto_recv
     p2p_uri_mode = False
-    if args.uri and ("dav" in args.uri or "/" in args.uri):
-        extracted_pin = args.uri.split("/")[-1].strip().replace("dav:", "").strip(":/ ")
-        if extracted_pin:
-            pin_arg = extracted_pin
-            auto_recv_arg = True
-            p2p_uri_mode = True
+    _uri_re = _re.compile(
+        r"^dav://(?:connect/([0-9A-Za-z-]{4,16})|\[[0-9a-fA-F:]+\]:[0-9]{1,5}/([0-9A-Za-z-]{4,16})|([0-9A-Za-z-]{6,12}))/?$"
+    )
+    if raw_uri:
+        m_uri = _uri_re.match(raw_uri)
+        if m_uri:
+            extracted_pin = next((g for g in m_uri.groups() if g), "")
+            if extracted_pin:
+                pin_arg = extracted_pin
+                auto_recv_arg = True
+                p2p_uri_mode = True
 
     try:
         from PySide6.QtGui import QSurfaceFormat
@@ -151,7 +165,7 @@ def main():
         custom_port=args.port,
         custom_target_port=args.target_port,
         auto_recv=auto_recv_arg,
-        auto_send=args.auto_send,
+        auto_send=auto_send_allowed,
         monitor_idx=args.monitor,
         custom_pin=pin_arg,
         p2p_uri_mode=p2p_uri_mode,

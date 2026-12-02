@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import platform
+import re
 import sys
 import time
 import zipfile
@@ -29,6 +30,38 @@ from src.dav.kernel.result import ServiceResult
 from src.dav.modules.telemetry.service import TelemetryService
 
 logger = logging.getLogger("DAV.Telemetry.Packager")
+
+_SENSITIVE_PATTERNS = (
+    (re.compile(r"(?i)(dav://connect/)([0-9A-Za-z-]{4,16})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(dav://\[[0-9a-fA-F:]+\]:[0-9]{1,5}/)([0-9A-Za-z-]{4,16})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\b(?:pin|chave|token|relay_token|session_seed)\b\s*[:=]\s*['\"]?)([0-9A-Za-z-]{4,64})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:pin|token)=)([^&\s]+)"), r"\1[REDACTED]"),
+    (re.compile(r"\b\d{3}-\d{3}\b"), "[PIN-REDACTED]"),
+)
+_SENSITIVE_DICT_KEYS = frozenset({"active_pin", "pin", "token", "relay_token", "session_seed", "secret"})
+
+
+def redact_sensitive_text(raw_text: str) -> str:
+    """Remove PINs, tokens e links de convite antes de exportar logs de suporte (MED-12)."""
+    text = str(raw_text or "")
+    for pattern, repl in _SENSITIVE_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def redact_sensitive_dict(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Sanitiza recursivamente dicionarios exportados no pacote de diagnostico."""
+    cleaned: Dict[str, Any] = {}
+    for k, v in (data or {}).items():
+        if str(k).lower() in _SENSITIVE_DICT_KEYS:
+            cleaned[k] = "[REDACTED]"
+        elif isinstance(v, dict):
+            cleaned[k] = redact_sensitive_dict(v)
+        elif isinstance(v, str):
+            cleaned[k] = redact_sensitive_text(v)
+        else:
+            cleaned[k] = v
+    return cleaned
 
 
 class DiagnosticPackager:
@@ -88,13 +121,17 @@ class DiagnosticPackager:
                     "route_mode": snap.route_mode,
                 })
 
-            # 3. Informações de Rotas de Rede
-            network_info = route_info or {"status": "STANDBY", "mode": "UNKNOWN"}
+            # 3. Informações de Rotas de Rede (sanitizadas contra vazamento de PIN/tokens)
+            network_info = redact_sensitive_dict(route_info or {"status": "STANDBY", "mode": "UNKNOWN"})
 
             # 4. Geração do Arquivo ZIP compactado
             with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                # Logs da Sessão
-                clean_logs = logs_text if logs_text else "[LOG_EMPTY] Nenhum log capturado no buffer.\n"
+                # Logs da Sessão (com redacao automatica de segredos)
+                clean_logs = (
+                    redact_sensitive_text(logs_text)
+                    if logs_text
+                    else "[LOG_EMPTY] Nenhum log capturado no buffer.\n"
+                )
                 zf.writestr("session_logs.txt", clean_logs)
 
                 # Snapshot de Telemetria

@@ -174,10 +174,18 @@ def run_elevated_broker_loop(
     injector = _create_native_broker_injector(force_synthetic=force_synthetic)
     sock.settimeout(0.20)
     last_parent_check = time.monotonic()
+    last_cmd_mono = last_parent_check
+    idle_timeout_sec = 1800.0  # Auto-encerramento apos 30 min sem uso (HIGH-11)
+    tb_rate = 2000.0
+    tb_cap = 250.0
+    tb_tokens = tb_cap
+    tb_last = last_parent_check
 
     try:
         while True:
             now = time.monotonic()
+            if (now - last_cmd_mono) >= idle_timeout_sec:
+                break
             if (now - last_parent_check) >= 0.25:
                 last_parent_check = now
                 injector.tick_watchdog(now_mono=now)
@@ -194,6 +202,7 @@ def run_elevated_broker_loop(
             if not cmd_b:
                 break
 
+            last_cmd_mono = time.monotonic()
             cmd = cmd_b[0]
             if cmd == _CMD_INJECT:
                 raw_pkt = _recv_exact(sock, INPUT_PACKET_SIZE)
@@ -201,7 +210,12 @@ def run_elevated_broker_loop(
                     break
                 pkt = InputEventPacket.unpack(raw_pkt)
                 if pkt is not None:
-                    injector.inject(pkt)
+                    dt_tb = max(0.0, last_cmd_mono - tb_last)
+                    tb_last = last_cmd_mono
+                    tb_tokens = min(tb_cap, tb_tokens + dt_tb * tb_rate)
+                    if tb_tokens >= 1.0:
+                        tb_tokens -= 1.0
+                        injector.inject(pkt)
             elif cmd == _CMD_BOUNDS:
                 raw_b = _recv_exact(sock, _BOUNDS_STRUCT.size)
                 if raw_b is None:
@@ -352,6 +366,32 @@ class ElevatedProxyInjector(BaseInputInjector):
             pass
 
 
+def _private_broker_run_dir() -> Path:
+    """Diretorio privado por usuario para token efemero do broker (evita %TEMP% compartilhado)."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "DA-V" / "run"
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            user = os.environ.get("USERNAME", "")
+            if user:
+                subprocess.run(
+                    ["icacls", str(base), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+                    capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    timeout=3,
+                )
+        except Exception:
+            pass
+        return base
+    base = Path.home() / ".local" / "share" / "dav" / "run"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
 def request_elevated_injector(
     bounds: Optional[MonitorBounds] = None,
     timeout_sec: float = 25.0,
@@ -369,7 +409,8 @@ def request_elevated_injector(
     port = int(listener.getsockname()[1])
 
     secret_hex = secrets.token_hex(32).encode("ascii")
-    fd_tmp, token_file = tempfile.mkstemp(prefix="dav_brk_", suffix=".tok")
+    run_dir = _private_broker_run_dir()
+    fd_tmp, token_file = tempfile.mkstemp(prefix="dav_brk_", suffix=".tok", dir=str(run_dir))
     try:
         try:
             os.chmod(token_file, 0o600)

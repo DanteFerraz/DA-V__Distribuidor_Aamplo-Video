@@ -33,10 +33,12 @@ __all__ = [
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DA-V — Daemon Transmissor de Video em Tempo Real")
-    parser.add_argument("--ip", default="", help="IP de destino direto (vazio para modo PIN P2P)")
+    from src.dav.modules.transport_p2p.crypto_pake import generate_secure_pin
+
+    parser = argparse.ArgumentParser(description="DA-V — Daemon Transmissor Local de Video (Somente Loopback)")
+    parser.add_argument("--ip", default="127.0.0.1", help="IP de destino loopback (127.0.0.1 ou ::1)")
     parser.add_argument("--port", type=int, default=9000, help="Porta UDP local/alvo (padrao: 9000)")
-    parser.add_argument("--pin", default="777-888", help="PIN de 6 digitos para autenticacao e P2P")
+    parser.add_argument("--pin", default=None, help="PIN de 6 digitos (gerado via CSPRNG se omitido)")
     parser.add_argument("--width", type=int, default=1920, help="Largura de saida")
     parser.add_argument("--height", type=int, default=1080, help="Altura de saida")
     parser.add_argument("--fps", type=int, default=60, help="Taxa de quadros alvo")
@@ -46,17 +48,26 @@ def main():
     parser.add_argument("--no-audio", action="store_true", help="Desativa captura/transmissao de audio")
     args = parser.parse_args()
 
+    # Blindagem Anti-RAT (CRIT-06): impede uso CLI sem GUI como transmissor remoto/WAN furtivo
+    if str(args.ip).strip() not in ("127.0.0.1", "::1", "localhost"):
+        print(
+            "[Seguranca] Execucao CLI headless permitida apenas em loopback (127.0.0.1 / ::1). "
+            "Para compartilhamento em rede, utilize a interface grafica oficial do DA-V com aprovacao do Host."
+        )
+        sys.exit(2)
+
+    pin_eff = args.pin or generate_secure_pin()
     stop_evt = mp.Event()
     stats_q: "mp.Queue" = mp.Queue(maxsize=16)
     cmd_q: "mp.Queue" = mp.Queue(maxsize=16)
     evt_q: "mp.Queue" = mp.Queue(maxsize=16)
 
-    print(f"[Daemon] Iniciando transmissor DA-V na porta {args.port} (PIN: {args.pin})...")
+    print(f"[Daemon Local] Iniciando transmissor DA-V em loopback ({args.ip}:{args.port})...")
     try:
         run_sender_subprocess(
             args.ip,
             args.port,
-            args.pin,
+            pin_eff,
             args.width,
             args.height,
             args.fps,

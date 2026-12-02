@@ -54,12 +54,12 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Root: HKA; Subkey: "Software\Classes\dav"; ValueType: string; ValueName: ""; ValueData: "URL:DA-V Protocol"; Flags: uninsdeletekey; Tasks: registerprotocol
 Root: HKA; Subkey: "Software\Classes\dav"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registerprotocol
 Root: HKA; Subkey: "Software\Classes\dav\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\dav_icon.ico,0"; Tasks: registerprotocol
-Root: HKA; Subkey: "Software\Classes\dav\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerprotocol
+Root: HKA; Subkey: "Software\Classes\dav\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --uri ""%1"""; Tasks: registerprotocol
 
 [Run]
-; Libera regras do Firewall do Windows para UDP (Streaming de Vídeo e LAN Beacon)
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""DA-V Video Streaming"" dir=in action=allow protocol=UDP localport=19000-19010 profile=any"; Flags: runhidden; Tasks: firewallrule
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""DA-V LAN Beacon"" dir=in action=allow protocol=UDP localport=9005 profile=any"; Flags: runhidden; Tasks: firewallrule
+; Libera regras seguras do Firewall do Windows (profile=private + escopo por executavel)
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""DA-V Video Streaming"" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=private program=""{app}\{#MyAppExeName}"""; Flags: runhidden; Tasks: firewallrule
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""DA-V LAN Beacon"" dir=in action=allow protocol=UDP localport=9005 profile=private remoteip=localsubnet program=""{app}\{#MyAppExeName}"""; Flags: runhidden; Tasks: firewallrule
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

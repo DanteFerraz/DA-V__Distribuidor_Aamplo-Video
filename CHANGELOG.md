@@ -4,6 +4,25 @@ Todas as mudanças arquiteturais, melhorias de protocolo e marcos de governança
 
 ---
 
+## [5.3.0] — 2026-12-02
+
+### Blindagem criptográfica fail-closed e proteção de credenciais (`transport_p2p`)
+- **Bloqueio total de downgrade AEAD (`packetizer.py` e `data_plane.py`):** `unpack_and_decrypt()` passa a exigir obrigatoriamente `FLAG_AEAD` e tag ChaCha20-Poly1305 válida sempre que uma cifra AEAD estiver presente (rejeitando `flags = 0` e XOR legado); `DataPlaneSender` rejeita `PT_INPUT` e `PT_WORKSPACE` antes de `pake.confirmed == True`.
+- **Eliminação da quebra offline do PIN, CSPRNG, SAS e lockout (`crypto_pake.py`):** Removido o `pin_tag(pin)` sem salt (substituído pela tag constante de protocolo `b"DAV5"`), adicionada derivação de código de verificação visual **SAS** de 6 caracteres (`XXX-XXX`), gerador criptográfico `generate_secure_pin()` via `secrets` e bloqueio automático (`PakeRateLimiter` + lockout após 5 `ACK2` inválidos), além da remoção de sondas legadas não autenticadas (`MAGIC_PLI`, `MAGIC_SYN`/`MAGIC_ACK`) no motor de transmissão.
+- **Sanitização do LAN Beacon (`lan_beacon.py` e `sheets.py`):** Removido completamente o campo `"pin"` dos pacotes UDP `9005` (`BEACON`, `PING`, `PONG`), desativada a varredura `/24` automática ao abrir o aplicativo e adicionado controle explícito na aba Sistema para ligar ou desligar a descoberta LAN.
+
+### Soberania do Host e proteção anti-RAT (`remote_desktop`, `stream_engine` e `src/ui/glass/`)
+- **Consentimento interativo obrigatório e banner persistente (`security_ui.py` e `main_window.py`):** Novo modal `HostApprovalDialog` exibindo dispositivo, origem/rota, código SAS e auto-recusa fail-closed em 30 segundos (nenhum quadro de vídeo, áudio ou entrada remota trafega antes da aprovação explícita), acompanhado do banner flutuante sempre visível `HostSessionBanner` (`WindowStaysOnTopHint`) com emblemas de permissões ativas e botões de revogação/encerramento em 1 clique.
+- **Isolamento de `SecurityGate` por peer e política anti-RAT (`security_gate.py`, `subprocess_sender.py` e `sender_worker.py`):** Cada peer adicional (`_extra_peers`) recebe seu próprio `SecurityGate` isolado (jamais herda mouse/teclado, clipboard, arquivos, shell ou admin do peer primário); terminal remoto oculto (`PtyShellManager`) desativado por padrão e bloqueado sob privilégio Admin; removida a elevação automática de UAC ao ativar o Modo Interativo; adicionada prioridade física do Host (`notify_local_host_activity`), encerramento automático do broker elevado no Panic Switch (`Ctrl+Alt+Shift+Esc`) e trilha local de auditoria `SecurityAuditLog`.
+- **Bloqueio de vetores headless e hardening de links `dav://` (`gui_app.py`, `dav_sender_worker.py`, `dav_installer_win.py` e `dav_setup.iss`):** Bloqueado `--auto-send` em binários empacotados, restrita a execução CLI de `dav_sender_worker.py` a loopback (`127.0.0.1`/`::1`), removido o PIN padrão fixo `"777-888"`, migrado o registro do protocolo para `--uri "%1"` com validação estrita e confirmação modal `UriConnectConfirmDialog`.
+
+### Servidor Rendezvous v3.3, Auto-Updater verificado, sandbox de arquivos e firewall
+- **Rendezvous e Blind Relay autenticados (`dav_rendezvous.py` v3.3.0, `blind_relay.py`, `http_tunnel_relay.py` e `signaling_client.py`):** Novo envelope UDP autenticado `DAV_RLY2` e cabeçalho HTTP `X-DAV-Relay-Token` com tokens por papel (`sender_relay_token` / `receiver_relay_token`), proteção contra sobrescrita de PIN (`409 Conflict`), rate-limit anti-enumeração por IP em `/p2p/resolve` (`429 Too Many Requests`), confiança em `X-Real-IP` restrita ao proxy loopback, endpoint `POST /p2p/unregister`, remoção de `Access-Control-Allow-Origin: *` e anonimização de PINs nos logs do servidor (`pin_id`).
+- **Supply-chain do Auto-Updater e ViGEmBus (`auto_installer.py`, `update_checker.py`, `gamepad_virtual_hub.py` e `release.yml`):** Exigência de HTTPS + allowlist oficial do GitHub (inclusive em redirecionamentos), sanitização anti-traversal, diretório temporário privado (`0o700`), verificação obrigatória de SHA-256 contra `SHA256SUMS.txt` (gerado automaticamente no pipeline de release) e verificação SHA-256 pinada do `ViGEmBusSetup_x64.msi` antes de acionar UAC.
+- **Transferência P2P de arquivos em disco, firewall privado e privacidade de logs (`workspace_agent.py`, `diagnostic_packager.py`, `elevation.py` e `setup_firewall.ps1`):** Recepção de arquivos em streaming direto para disco com teto de concorrência (`3`), guarda anti-symlink e quarentena automática (`.bloqueado`) para extensões executáveis/scripts; regras de Windows Firewall escopadas a `profile=private` e ao executável `DA-V.exe`; guarda Zip-Slip no instalador Windows; pasta privada com ACL para o token do broker elevado; redação automática de PINs, tokens e URIs no `DiagnosticPackager`.
+
+---
+
 ## [5.2.0] — 2026-11-26
 
 ### Suporte nativo Dual-Stack IPv6 e hosts IPv6-Only (`src/dav/modules/transport_p2p/dualstack.py`)

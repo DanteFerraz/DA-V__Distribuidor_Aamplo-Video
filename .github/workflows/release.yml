@@ -333,6 +333,11 @@ jobs:
           path: release_bundle
           merge-multiple: true
 
+      - name: Generate Official SHA-256 Checksums Manifest
+        run: |
+          (cd release_bundle && sha256sum * > SHA256SUMS.txt)
+          cat release_bundle/SHA256SUMS.txt
+
       - name: Create GitHub Release with Multi-OS Builds
         uses: softprops/action-gh-release@v2
         with:

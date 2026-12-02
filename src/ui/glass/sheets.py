@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 from src.dav.modules.capture.service import enumerate_system_monitors
+from src.dav.modules.remote_desktop.security_gate import is_remote_shell_policy_enabled
 from src.ui.qt_compat import (
     QCheckBox,
     QComboBox,
@@ -165,6 +166,7 @@ class SettingsSheet(BaseOverlaySheet):
     admin_elevation_requested = Signal()
     panic_revoke_requested = Signal()
     open_gamepad_tester_requested = Signal()
+    lan_beacon_toggled = Signal(bool)
 
     def __init__(
         self,
@@ -391,13 +393,32 @@ class SettingsSheet(BaseOverlaySheet):
         self.chk_allow_gamepad.toggled.connect(self._emit_remote_perms)
         perm_lay.addWidget(self.chk_allow_gamepad)
 
-        self.chk_allow_clip_files = QCheckBox("Permitir Área de Transferência (Clipboard) e Envio de Arquivos P2P")
+        self.chk_allow_clip_files = QCheckBox("Permitir Envio de Arquivos P2P (Executaveis em Quarentena Automatica)")
         self.chk_allow_clip_files.setChecked(False)
         self.chk_allow_clip_files.toggled.connect(self._emit_remote_perms)
         perm_lay.addWidget(self.chk_allow_clip_files)
 
-        self.chk_allow_shell = QCheckBox("Permitir Terminal Remoto Persistente (PTY / PowerShell)")
+        self.chk_allow_clipboard = QCheckBox("Permitir Sincronizacao de Area de Transferencia (Clipboard)")
+        self.chk_allow_clipboard.setChecked(False)
+        self.chk_allow_clipboard.setToolTip(
+            "Desativado por padrao para evitar vazamento acidental de senhas copiadas."
+        )
+        self.chk_allow_clipboard.toggled.connect(self._emit_remote_perms)
+        perm_lay.addWidget(self.chk_allow_clipboard)
+
+        shell_policy_on = is_remote_shell_policy_enabled()
+        self.chk_allow_shell = QCheckBox(
+            "Permitir Terminal Remoto (Desativado por Politica Anti-RAT)"
+            if not shell_policy_on
+            else "Permitir Terminal Remoto Persistente (PTY / PowerShell — Auditado)"
+        )
         self.chk_allow_shell.setChecked(False)
+        self.chk_allow_shell.setEnabled(shell_policy_on)
+        if not shell_policy_on:
+            self.chk_allow_shell.setToolTip(
+                "Bloqueado por padrao para impedir execucao oculta de comandos. "
+                "Use o terminal visivel na propria tela compartilhada."
+            )
         self.chk_allow_shell.toggled.connect(self._emit_remote_perms)
         perm_lay.addWidget(self.chk_allow_shell)
 
@@ -509,6 +530,14 @@ class SettingsSheet(BaseOverlaySheet):
             btn.clicked.connect(sig.emit)
             tools_grid.addWidget(btn, idx // 2, idx % 2)
 
+        self.chk_lan_beacon = QCheckBox("Descoberta na Rede Local (Beacon LAN UDP 9005 — sem exposicao de PIN)")
+        self.chk_lan_beacon.setChecked(True)
+        self.chk_lan_beacon.setToolTip(
+            "Desative em redes corporativas ou Wi-Fi publico para nao anunciar presenca na sub-rede."
+        )
+        self.chk_lan_beacon.toggled.connect(self.lan_beacon_toggled.emit)
+        tools_grid.addWidget(self.chk_lan_beacon, (len(actions) + 1) // 2, 0, 1, 2)
+
         lay.addWidget(tools_group)
         lay.addStretch(1)
         return page
@@ -561,24 +590,21 @@ class SettingsSheet(BaseOverlaySheet):
         self.txt_send_pin.setText(pin)
 
     def _emit_remote_perms(self, _checked: bool = False) -> None:
-        clip_files = self.chk_allow_clip_files.isChecked()
         self.remote_perms_changed.emit({
             "allow_input": self.chk_allow_input.isChecked(),
             "allow_gamepad": self.chk_allow_gamepad.isChecked(),
-            "allow_clipboard": clip_files,
-            "allow_files": clip_files,
-            "allow_shell": self.chk_allow_shell.isChecked(),
+            "allow_clipboard": self.chk_allow_clipboard.isChecked(),
+            "allow_files": self.chk_allow_clip_files.isChecked(),
+            "allow_shell": self.chk_allow_shell.isChecked() and is_remote_shell_policy_enabled(),
         })
 
     def sync_remote_permissions(self, perms: dict) -> None:
         for chk, val in (
             (self.chk_allow_input, bool(perms.get("allow_input", False))),
             (self.chk_allow_gamepad, bool(perms.get("allow_gamepad", False))),
-            (
-                self.chk_allow_clip_files,
-                bool(perms.get("allow_clipboard", False) or perms.get("allow_files", False)),
-            ),
-            (self.chk_allow_shell, bool(perms.get("allow_shell", False))),
+            (self.chk_allow_clip_files, bool(perms.get("allow_files", False))),
+            (self.chk_allow_clipboard, bool(perms.get("allow_clipboard", False))),
+            (self.chk_allow_shell, bool(perms.get("allow_shell", False)) and is_remote_shell_policy_enabled()),
         ):
             chk.blockSignals(True)
             chk.setChecked(val)

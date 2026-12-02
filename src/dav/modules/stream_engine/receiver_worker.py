@@ -30,7 +30,11 @@ from src.dav.modules.remote_desktop.protocol import (
 from src.dav.modules.remote_desktop.security_gate import SecurityGate, WorkspacePermissions
 from src.dav.modules.remote_desktop.workspace_agent import WorkspaceAgent
 from src.dav.modules.telemetry.stage_probe import probe_send
-from src.dav.modules.transport_p2p.blind_relay import unwrap_relay_packet, wrap_relay_packet
+from src.dav.modules.transport_p2p.blind_relay import (
+    MAGIC_RLY2,
+    unwrap_relay_packet,
+    wrap_relay_packet,
+)
 from src.dav.modules.transport_p2p.candidates import is_lan_address
 from src.dav.modules.transport_p2p.data_plane import DataPlaneReceiver
 from src.dav.modules.transport_p2p.dualstack import (
@@ -65,6 +69,7 @@ class ReceiverWorker:
         candidates: Optional[List[Tuple[str, int, str]]] = None,
         relay_addr: Optional[Tuple[str, int]] = None,
         relay_http_base_url: Optional[str] = None,
+        relay_token: str = "",
         on_frame: Optional[Callable[[np.ndarray], None]] = None,
         on_encoded_frame: Optional[Callable[[bytes, int, int, int, bool], None]] = None,
         on_audio: Optional[Callable[[int, int, bytes], None]] = None,
@@ -85,6 +90,7 @@ class ReceiverWorker:
         self.clean_pin = pin.replace("-", "").replace(" ", "").strip()
         self.candidates = list(candidates or [])
         self.relay_addr = (canonicalize_ip(relay_addr[0]), int(relay_addr[1])) if relay_addr else None
+        self.relay_token: str = str(relay_token or "").strip()
         self.relay_http_base_url: Optional[str] = relay_http_base_url or (
             f"http://{format_url_host(self.relay_addr[0])}" if self.relay_addr else None
         )
@@ -294,6 +300,8 @@ class ReceiverWorker:
         if relay_info and relay_info.get("host") and relay_info.get("port"):
             r_host = canonicalize_ip(str(relay_info["host"]))
             self.relay_addr = (r_host, int(relay_info["port"]))
+            if relay_info.get("token"):
+                self.relay_token = str(relay_info["token"]).strip()
             if relay_info.get("http_base_url"):
                 self.relay_http_base_url = str(relay_info["http_base_url"])
             elif not self.relay_http_base_url:
@@ -323,6 +331,7 @@ class ReceiverWorker:
             role="R",
             on_packet_rx=_on_http_pkt,
             on_connected=_on_http_conn,
+            relay_token=self.relay_token,
         )
         self._http_relay.start()
 
@@ -339,7 +348,12 @@ class ReceiverWorker:
         if self._use_http_relay and self._http_relay is not None:
             self._http_relay.send_datagram(payload)
         elif self._use_relay and self.relay_addr:
-            sendto_dualstack(self.sock, wrap_relay_packet(self.clean_pin, b"R", payload), self.relay_addr[0], self.relay_addr[1])
+            sendto_dualstack(
+                self.sock,
+                wrap_relay_packet(self.clean_pin, b"R", payload, relay_token=self.relay_token or None),
+                self.relay_addr[0],
+                self.relay_addr[1],
+            )
         elif self._sender_addr:
             sendto_dualstack(self.sock, payload, self._sender_addr[0], self._sender_addr[1])
 
@@ -349,7 +363,7 @@ class ReceiverWorker:
             sendto_dualstack(self.sock, syn, ip, port)
 
         if self.relay_addr and not self._punch_locked:
-            hello = wrap_relay_packet(self.clean_pin, b"R", syn)
+            hello = wrap_relay_packet(self.clean_pin, b"R", syn, relay_token=self.relay_token or None)
             sendto_dualstack(self.sock, hello, self.relay_addr[0], self.relay_addr[1])
 
         if self._use_http_relay and self._http_relay is not None:
@@ -447,7 +461,12 @@ class ReceiverWorker:
                 and (mono_now - start_mono >= 0.85)
                 and (mono_now - last_relay_bind >= 0.30)
             ):
-                sendto_dualstack(self.sock, wrap_relay_packet(self.clean_pin, b"R", b"BIND"), self.relay_addr[0], self.relay_addr[1])
+                sendto_dualstack(
+                    self.sock,
+                    wrap_relay_packet(self.clean_pin, b"R", b"BIND", relay_token=self.relay_token or None),
+                    self.relay_addr[0],
+                    self.relay_addr[1],
+                )
                 last_relay_bind = mono_now
 
             if (
@@ -480,7 +499,7 @@ class ReceiverWorker:
             total_packets += 1
             interval_bytes += len(raw_pkt)
 
-            if raw_pkt.startswith(MAGIC_RLY):
+            if raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
                 unwrapped = unwrap_relay_packet(raw_pkt)
                 if unwrapped:
                     r_pin, _, payload = unwrapped
@@ -503,15 +522,6 @@ class ReceiverWorker:
                     if self.on_route_locked:
                         self.on_route_locked(self.relay_addr[0], self.relay_addr[1], "Blind Relay UDP")
                 continue
-
-            if raw_pkt.startswith(MAGIC_SYN) or raw_pkt.startswith(MAGIC_ACK):
-                if not raw_pkt.startswith(b"DAV_P2P_SYN2") and not raw_pkt.startswith(b"DAV_P2P_ACK2"):
-                    syn_b = self.dp.build_pake_syn()
-                    if from_http_relay and self._http_relay is not None:
-                        self._http_relay.send_datagram(syn_b)
-                    else:
-                        sendto_dualstack(self.sock, syn_b, addr[0], addr[1])
-                    continue
 
             ev = self.dp.process_packet(raw_pkt)
             kind = ev["kind"]
@@ -553,7 +563,12 @@ class ReceiverWorker:
                     if from_http_relay and self._http_relay is not None:
                         self._http_relay.send_datagram(ev["reply_pake"])
                     elif self._use_relay and self.relay_addr:
-                        sendto_dualstack(self.sock, wrap_relay_packet(self.clean_pin, b"R", ev["reply_pake"]), self.relay_addr[0], self.relay_addr[1])
+                        sendto_dualstack(
+                            self.sock,
+                            wrap_relay_packet(self.clean_pin, b"R", ev["reply_pake"], relay_token=self.relay_token or None),
+                            self.relay_addr[0],
+                            self.relay_addr[1],
+                        )
                     else:
                         sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
                 if self.dp.pake.confirmed:

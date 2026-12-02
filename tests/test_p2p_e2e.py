@@ -233,10 +233,13 @@ def test_p2p_symmetric_cgnat_blind_relay_fallback():
         }
 
         def _on_paired(peer_dict):
+            r_meta = dict(peer_dict.get("_relay") or {})
+            r_meta["host"] = "127.0.0.1"
+            r_meta["port"] = stun_p
             tx_engine.pair_sender_peer(
                 peer_info=peer_dict,
                 my_public_ip="198.51.100.11",
-                relay_info={"host": "127.0.0.1", "port": stun_p},
+                relay_info=r_meta,
             )
 
         reg = tx_p2p.register_as_sender(
@@ -267,13 +270,16 @@ def test_p2p_symmetric_cgnat_blind_relay_fallback():
                 if bgr is not None:
                     decoded_relay_frames.append(bgr)
 
+        rx_relay_info = dict(res.get("relay") or {})
+        rx_relay_info["host"] = "127.0.0.1"
+        rx_relay_info["port"] = stun_p
         ok_rx = rx_engine.start_receiver(
             bind_port=19202,
             pin=pin,
             on_frame_ready=_on_relay_frame,
             peer_info=blocked_peer,
             my_public_ip="203.0.113.22",
-            relay_info={"host": "127.0.0.1", "port": stun_p},
+            relay_info=rx_relay_info,
             on_p2p_status=lambda ip, port, route: relay_routes.append(("rx", route)),
         )
         assert ok_rx

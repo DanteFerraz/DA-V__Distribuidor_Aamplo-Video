@@ -37,6 +37,8 @@ class UpdateInfo:
     download_url: str
     asset_name: str
     published_at: str = ""
+    checksums_url: str = ""
+    expected_sha256: str = ""
 
 
 class UpdateChecker:
@@ -90,13 +92,19 @@ class UpdateChecker:
         release_notes = payload.get("body", "Melhorias de desempenho e estabilidade.")
         published_at = payload.get("published_at", "")
 
-        # Localização do asset compatível com o SO atual
+        # Localizacao do asset compativel com o SO atual e manifesto SHA256SUMS.txt
         download_url = ""
         asset_name = ""
+        checksums_url = ""
         assets: List[Dict[str, Any]] = payload.get("assets", [])
 
+        for a in assets:
+            nm = str(a.get("name", "")).strip()
+            if nm.upper() in ("SHA256SUMS.TXT", "SHA256SUMS"):
+                checksums_url = str(a.get("browser_download_url", ""))
+                break
+
         if sys.platform == "win32":
-            # Prioridade para o instalador .exe do Windows
             for a in assets:
                 name = a.get("name", "")
                 if name.endswith(".exe") and ("installer" in name.lower() or "instalador" in name.lower() or "windows" in name.lower() or "da-v" in name.lower()):
@@ -110,19 +118,14 @@ class UpdateChecker:
                         asset_name = a.get("name", "")
                         break
         else:
-            # Linux x86_64
             for a in assets:
                 name = a.get("name", "")
-                if "linux" in name.lower() and ("instalador" in name.lower() or "tar.gz" in name.lower() or not "." in name):
+                if "linux" in name.lower() and ("instalador" in name.lower() or "tar.gz" in name.lower() or "." not in name):
                     download_url = a.get("browser_download_url", "")
                     asset_name = name
                     break
 
-        # Fallback genérico se nenhum asset binário for explicitado
-        if not download_url and assets:
-            download_url = assets[0].get("browser_download_url", "")
-            asset_name = assets[0].get("name", "")
-
+        # Sem fallback cego para assets[0] (CRIT-08)
         info = UpdateInfo(
             has_update=has_update,
             current_version=current_version,
@@ -132,6 +135,7 @@ class UpdateChecker:
             download_url=download_url,
             asset_name=asset_name,
             published_at=published_at,
+            checksums_url=checksums_url,
         )
 
         return ServiceResult.ok(info, code="CHECK_COMPLETED")

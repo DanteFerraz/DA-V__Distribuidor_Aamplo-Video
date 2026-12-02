@@ -467,8 +467,26 @@ def check_host_gamepad_driver_status() -> Dict[str, Any]:
     }
 
 
+EXPECTED_VIGEMBUS_MSI_SHA256 = "5abbba8a4a07aaaeb50b4666183b2f243e0e5ad288026d2a9f3595ed237c4b28"
+
+
+def verify_vigembus_msi_integrity(msi_path: os.PathLike[str] | str) -> bool:
+    """Valida o hash SHA-256 pinado do instalador ViGEmBusSetup_x64.msi antes de elevar via UAC."""
+    import hashlib
+    import hmac
+
+    try:
+        h = hashlib.sha256()
+        with open(msi_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return hmac.compare_digest(h.hexdigest().lower(), EXPECTED_VIGEMBUS_MSI_SHA256)
+    except OSError:
+        return False
+
+
 def install_vigembus_driver_win32() -> Tuple[bool, str]:
-    """Aciona instalacao assistida do driver ViGEmBus via MSI offline embutido ou fallback winget + UAC."""
+    """Aciona instalacao assistida do driver ViGEmBus via MSI offline verificado (SHA-256) ou winget + UAC."""
     if sys.platform != "win32":
         return False, "Instalador ViGEmBus aplica-se apenas ao Windows."
     try:
@@ -476,12 +494,14 @@ def install_vigembus_driver_win32() -> Tuple[bool, str]:
 
         msi_path = find_vigem_bus_installer_msi()
         if msi_path is not None and msi_path.is_file():
+            if not verify_vigembus_msi_integrity(msi_path):
+                return False, "Integridade SHA-256 do ViGEmBusSetup_x64.msi falhou. Instalacao bloqueada."
             ret = ctypes.windll.shell32.ShellExecuteW(
                 None, "runas", "msiexec.exe", f'/i "{msi_path}" /qb', None, 1
             )
             if int(ret) <= 32:
                 return False, f"Autorizacao UAC recusada (codigo={ret})."
-            return True, "Instalador offline ViGEmBus (MSI) iniciado via UAC."
+            return True, "Instalador offline ViGEmBus (MSI verificado) iniciado via UAC."
 
         cmd_args = '/c winget install --id Nefarius.ViGEmBus --exact --accept-package-agreements --accept-source-agreements'
         ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", cmd_args, None, 1)

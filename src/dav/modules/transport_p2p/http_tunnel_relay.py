@@ -48,10 +48,12 @@ class HttpTunnelRelayClient:
         role: str,
         on_packet_rx: Callable[[bytes], None],
         on_connected: Optional[Callable[[], None]] = None,
+        relay_token: str = "",
     ):
         self.base_url = base_url.rstrip("/")
         self.clean_pin = normalize_pin(pin)
         self.role = "S" if str(role).upper().startswith("S") else "R"
+        self.relay_token = str(relay_token or "").strip()
         self._on_packet_rx = on_packet_rx
         self._on_connected = on_connected
 
@@ -123,6 +125,8 @@ class HttpTunnelRelayClient:
                 if not self._running:
                     return
                 headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+                if self.relay_token:
+                    headers["X-DAV-Relay-Token"] = self.relay_token
                 if host_hdr:
                     headers["Host"] = host_hdr
                 req = urllib.request.Request(f"{b_url}{path}", headers=headers)
@@ -206,6 +210,8 @@ class HttpTunnelRelayClient:
                 "Content-Type": "application/octet-stream",
                 "Connection": "keep-alive",
             }
+            if self.relay_token:
+                headers["X-DAV-Relay-Token"] = self.relay_token
             if self._host_header:
                 headers["Host"] = self._host_header
 

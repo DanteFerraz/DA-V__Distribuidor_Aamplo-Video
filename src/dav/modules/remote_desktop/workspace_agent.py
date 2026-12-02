@@ -20,10 +20,12 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -32,12 +34,22 @@ from src.dav.modules.remote_desktop.protocol import (
     WorkspaceMessage,
     WsMsgType,
 )
-from src.dav.modules.remote_desktop.security_gate import SecurityGate
+from src.dav.modules.remote_desktop.security_gate import SecurityAuditLog, SecurityGate
 
 MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024        # 2 MB
 MAX_FILE_BYTES = 512 * 1024 * 1024           # 512 MB
 FILE_CHUNK_PAYLOAD_SIZE = 1150               # Seguro dentro do MTU UDP 1300 c/ AEAD + ARQ
+MAX_FILE_CHUNK_BYTES = 8192                  # Teto de seguranca por bloco recebido
+MAX_CONCURRENT_RX_TRANSFERS = 3              # Previne esgotamento de descritores/disco (HIGH-09)
 _FILE_CHUNK_HDR = struct.Struct("!16sI")     # 16B uuid + uint32 chunk_idx
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+DANGEROUS_FILE_EXTENSIONS = frozenset({
+    ".exe", ".msi", ".msp", ".bat", ".cmd", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".scr",
+    ".com", ".pif", ".lnk", ".dll", ".cpl", ".reg", ".inf", ".jar",
+    ".sh", ".bash", ".zsh", ".csh", ".desktop", ".appimage", ".run",
+})
 
 
 def sanitize_filename(raw_name: str) -> str:
@@ -367,19 +379,39 @@ class WorkspaceAgent:
             if not info:
                 return
             try:
+                if len(self._rx_transfers) >= MAX_CONCURRENT_RX_TRANSFERS:
+                    return
                 tid_bytes = bytes.fromhex(str(info.get("transfer_id", "")))
                 size = int(info.get("size", 0))
                 total_chunks = max(1, int(info.get("total_chunks", 1)))
-                if len(tid_bytes) != 16 or size < 0 or size > MAX_FILE_BYTES:
+                sha_hex = str(info.get("sha256", "")).strip().lower()
+                if (
+                    len(tid_bytes) != 16
+                    or size < 0
+                    or size > MAX_FILE_BYTES
+                    or total_chunks > ((MAX_FILE_BYTES // 256) + 2)
+                    or not _HEX64_RE.match(sha_hex)
+                ):
                     return
                 safe_name = sanitize_filename(str(info.get("filename", "arquivo.bin")))
+                self.download_dir.mkdir(parents=True, exist_ok=True)
+                base_dir = self.download_dir.resolve()
+                part_path = (base_dir / f".dav_rx_{tid_bytes.hex()}.part").resolve()
+                if not part_path.is_relative_to(base_dir) or part_path.is_symlink():
+                    return
+                part_fh = open(part_path, "wb+")
                 self._rx_transfers[tid_bytes] = {
                     "transfer_id": tid_bytes.hex(),
                     "filename": safe_name,
                     "size": size,
-                    "sha256": str(info.get("sha256", "")).lower(),
+                    "sha256": sha_hex,
                     "total_chunks": total_chunks,
-                    "chunks": {},
+                    "part_path": part_path,
+                    "part_fh": part_fh,
+                    "received_indices": set(),
+                    "received_bytes": 0,
+                    "chunk_stride": FILE_CHUNK_PAYLOAD_SIZE,
+                    "created_mono": time.monotonic(),
                 }
                 if self.on_file_status:
                     self.on_file_status({"stage": "receiving", "filename": safe_name, "progress": 0.0})
@@ -393,9 +425,29 @@ class WorkspaceAgent:
             state = self._rx_transfers.get(tid_bytes)
             if state is None:
                 return
-            state["chunks"][chunk_idx] = msg.payload[_FILE_CHUNK_HDR.size :]
-            got = len(state["chunks"])
+            chunk_data = msg.payload[_FILE_CHUNK_HDR.size :]
             tot = state["total_chunks"]
+            if (
+                chunk_idx >= tot
+                or len(chunk_data) > MAX_FILE_CHUNK_BYTES
+                or chunk_idx in state["received_indices"]
+            ):
+                return
+            if (state["received_bytes"] + len(chunk_data)) > max(state["size"], MAX_FILE_CHUNK_BYTES):
+                self._abort_file_rx(tid_bytes, "Tamanho excede o declarado no manifesto.")
+                return
+            if chunk_idx == 0 and len(chunk_data) > 0:
+                state["chunk_stride"] = len(chunk_data)
+            try:
+                fh = state["part_fh"]
+                fh.seek(chunk_idx * state["chunk_stride"])
+                fh.write(chunk_data)
+                state["received_indices"].add(chunk_idx)
+                state["received_bytes"] += len(chunk_data)
+            except OSError:
+                self._abort_file_rx(tid_bytes, "Erro de escrita em disco.")
+                return
+            got = len(state["received_indices"])
             if got >= tot:
                 self._finalize_file_rx(tid_bytes, state)
             elif self.on_file_status and (got % 16 == 0):
@@ -411,23 +463,68 @@ class WorkspaceAgent:
                 self.on_file_status(info)
 
         elif mt == WsMsgType.SHELL_STDIN and is_host:
-            self.shell.write_stdin(msg.payload)
+            if self.gate.allow_workspace_msg(WsMsgType.SHELL_STDIN):
+                SecurityAuditLog.record("remote_shell_stdin", {"bytes": len(msg.payload)})
+                self.shell.write_stdin(msg.payload)
 
         elif mt == WsMsgType.SHELL_RESIZE and is_host and len(msg.payload) >= 4:
-            cols, rows = struct.unpack("!HH", msg.payload[:4])
-            self.shell.resize(cols, rows)
+            if self.gate.allow_workspace_msg(WsMsgType.SHELL_RESIZE):
+                cols, rows = struct.unpack("!HH", msg.payload[:4])
+                self.shell.resize(cols, rows)
 
         elif mt == WsMsgType.SHELL_STDOUT and not is_host:
             if self.on_shell_output:
                 self.on_shell_output(msg.payload.decode("utf-8", errors="replace"))
 
+    def _abort_file_rx(self, tid_bytes: bytes, reason: str) -> None:
+        state = self._rx_transfers.pop(tid_bytes, None)
+        if state is None:
+            return
+        try:
+            state["part_fh"].close()
+        except Exception:
+            pass
+        try:
+            Path(state["part_path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+        done_info = {
+            "stage": "error",
+            "transfer_id": state["transfer_id"],
+            "ok": False,
+            "filename": state["filename"],
+            "error": reason,
+        }
+        self._emit_wire(self.channel.send_json(WsMsgType.FILE_DONE, done_info))
+        if self.on_file_status:
+            self.on_file_status(done_info)
+
     def _finalize_file_rx(self, tid_bytes: bytes, state: Dict[str, Any]) -> None:
         self._rx_transfers.pop(tid_bytes, None)
-        ordered = [state["chunks"].get(i, b"") for i in range(state["total_chunks"])]
-        full_bytes = b"".join(ordered)
-        actual_sha = hashlib.sha256(full_bytes).hexdigest().lower()
+        part_path = Path(state["part_path"])
+        try:
+            fh = state["part_fh"]
+            fh.truncate(state["size"])
+            fh.flush()
+            fh.seek(0)
+            h = hashlib.sha256()
+            while True:
+                blk = fh.read(65536)
+                if not blk:
+                    break
+                h.update(blk)
+            fh.close()
+            actual_sha = h.hexdigest().lower()
+        except Exception:
+            try:
+                state["part_fh"].close()
+            except Exception:
+                pass
+            part_path.unlink(missing_ok=True)
+            return
 
-        if state["sha256"] and actual_sha != state["sha256"]:
+        if not state["sha256"] or actual_sha != state["sha256"]:
+            part_path.unlink(missing_ok=True)
             done_info = {
                 "stage": "error",
                 "transfer_id": state["transfer_id"],
@@ -441,24 +538,39 @@ class WorkspaceAgent:
             return
 
         self.download_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = self.download_dir.resolve()
         base_name = sanitize_filename(state["filename"])
-        dest = self.download_dir / base_name
+        quarantined = False
+        ext_lower = Path(base_name).suffix.lower()
+        if ext_lower in DANGEROUS_FILE_EXTENSIONS:
+            base_name = f"{base_name}.bloqueado"
+            quarantined = True
+
+        dest = base_dir / base_name
         stem, suffix = dest.stem, dest.suffix
         counter = 1
-        while dest.exists():
-            dest = self.download_dir / f"{stem}_{counter}{suffix}"
+        while dest.exists() or dest.is_symlink():
+            dest = base_dir / f"{stem}_{counter}{suffix}"
             counter += 1
 
-        tmp_dest = self.download_dir / f".{dest.name}.part"
-        tmp_dest.write_bytes(full_bytes)
-        tmp_dest.replace(dest)
+        dest_resolved = dest.resolve()
+        if not dest_resolved.is_relative_to(base_dir) or dest.is_symlink():
+            part_path.unlink(missing_ok=True)
+            return
+
+        part_path.replace(dest)
+        SecurityAuditLog.record(
+            "file_quarantined" if quarantined else "file_received",
+            {"filename": dest.name, "size": state["size"], "sha256": actual_sha[:16]},
+        )
 
         done_info = {
             "stage": "completed",
             "transfer_id": state["transfer_id"],
             "ok": True,
             "filename": dest.name,
-            "size": len(full_bytes),
+            "size": state["size"],
+            "quarantined": quarantined,
             "progress": 100.0,
         }
         self._emit_wire(self.channel.send_json(WsMsgType.FILE_DONE, done_info))
@@ -467,4 +579,14 @@ class WorkspaceAgent:
 
     def close(self) -> None:
         self.shell.close()
-        self._rx_transfers.clear()
+        for tid_b in list(self._rx_transfers.keys()):
+            st = self._rx_transfers.pop(tid_b, None)
+            if st is not None:
+                try:
+                    st["part_fh"].close()
+                except Exception:
+                    pass
+                try:
+                    Path(st["part_path"]).unlink(missing_ok=True)
+                except Exception:
+                    pass

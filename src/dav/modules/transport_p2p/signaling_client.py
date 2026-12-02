@@ -446,13 +446,16 @@ class P2PChannelClient:
         self.base_url = self._make_base_url(rendezvous_host, http_port)
         self._effective_base_url: str = self.base_url
         self._effective_host_header: Optional[str] = None
+        self._registered_pin: Optional[str] = None
+        self._registered_token: Optional[str] = None
         self.is_running = False
 
     @staticmethod
     def _make_base_url(host: str, port: int) -> str:
         url_h = format_url_host(host)
-        if port == 443:
-            return f"https://{url_h}"
+        scheme_override = os.environ.get("DAV_RENDEZVOUS_SCHEME", "").strip().lower()
+        if port == 443 or scheme_override == "https":
+            return f"https://{url_h}" if port == 443 else f"https://{url_h}:{port}"
         if port == 80:
             return f"http://{url_h}"
         return f"http://{url_h}:{port}"
@@ -616,22 +619,34 @@ class P2PChannelClient:
                 payload_dict["public_ipv6"] = pub_ipv6
                 payload_dict["public_ipv6_port"] = pub_ipv6_port
 
-            with self._urlopen_resilient(
-                "/p2p/register",
-                data=json.dumps(payload_dict).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                timeout=4.0,
-            ) as resp:
-                reg_data = json.loads(resp.read().decode("utf-8"))
+            import urllib.error
+
+            try:
+                with self._urlopen_resilient(
+                    "/p2p/register",
+                    data=json.dumps(payload_dict).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    timeout=4.0,
+                ) as resp:
+                    reg_data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 409:
+                    return {"status": "conflict", "error": "PIN ja em uso por outra sessao ativa"}
+                raise
 
             token = reg_data.get("token")
             if not token:
                 return None
 
+            self._registered_pin = clean_pin
+            self._registered_token = str(token)
+
             default_relay = reg_data.get("relay") or {"host": self.rendezvous_host, "port": self.stun_port}
             if isinstance(default_relay, dict):
                 default_relay = dict(default_relay)
                 default_relay.setdefault("http_base_url", self._effective_base_url)
+                if reg_data.get("relay_token") and not default_relay.get("token"):
+                    default_relay["token"] = reg_data["relay_token"]
             self.is_running = True
 
             if on_paired_callback:
@@ -647,6 +662,8 @@ class P2PChannelClient:
                         peer = dict(raw_peer)
                         r_copy = dict(relay_obj) if isinstance(relay_obj, dict) else dict(default_relay)
                         r_copy.setdefault("http_base_url", self._effective_base_url)
+                        if isinstance(default_relay, dict) and default_relay.get("token") and not r_copy.get("token"):
+                            r_copy["token"] = default_relay["token"]
                         peer["_relay"] = r_copy
                         peer_sig = (
                             canonicalize_ip(str(peer.get("public_ip") or "")),
@@ -744,6 +761,23 @@ class P2PChannelClient:
 
     def stop(self):
         self.is_running = False
+        pin_to_clear = self._registered_pin
+        tok_to_clear = self._registered_token
+        self._registered_pin = None
+        self._registered_token = None
+        if pin_to_clear and tok_to_clear:
+            def _bg_unreg():
+                try:
+                    with self._urlopen_resilient(
+                        "/p2p/unregister",
+                        data=json.dumps({"pin": pin_to_clear, "token": tok_to_clear}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        timeout=1.2,
+                    ):
+                        pass
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_unreg, daemon=True, name="P2P-Unreg").start()
 
     def resolve_receiver_target(
         self,
@@ -805,6 +839,8 @@ class P2PChannelClient:
             if res_data.get("status") == "paired":
                 r_info = dict(res_data.get("relay") or {"host": self.rendezvous_host, "port": self.stun_port})
                 r_info.setdefault("http_base_url", self._effective_base_url)
+                if res_data.get("relay_token") and not r_info.get("token"):
+                    r_info["token"] = res_data["relay_token"]
                 res_data["relay"] = r_info
                 return res_data
 
@@ -824,9 +860,9 @@ class P2PChannelClient:
         if not candidates:
             return ("127.0.0.1", 9000, "lan")
 
-        clean_pin = normalize_pin(pin)
-        syn_pkt = f"DAV_P2P_SYN:{clean_pin}".encode("ascii") if clean_pin else MAGIC_SYN
-        ack_pkt = f"DAV_P2P_ACK:{clean_pin}".encode("ascii") if clean_pin else MAGIC_ACK
+        # Nunca trafega PIN literal em sondas UDP legadas (CRIT-02)
+        syn_pkt = MAGIC_SYN
+        ack_pkt = MAGIC_ACK
 
         old_timeout = local_sock.gettimeout()
         local_sock.settimeout(0.12)

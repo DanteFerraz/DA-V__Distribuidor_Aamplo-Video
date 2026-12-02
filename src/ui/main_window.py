@@ -14,7 +14,6 @@ Shell principal de tela unica em vidro translucido sobre gradiente mint-teal:
 
 import os
 import platform
-import random
 import re
 import socket
 import sys
@@ -26,11 +25,13 @@ from src.dav.kernel.contracts import (
     EVENT_CLIENT_KEYBOARD_PROFILE,
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
+    EVENT_PEER_APPROVAL_REQUEST,
     EVENT_REMOTE_CLIPBOARD,
     EVENT_REMOTE_FILE_STATUS,
     EVENT_REMOTE_INPUT_METRICS,
     EVENT_REMOTE_PERM_CHANGED,
     EVENT_REMOTE_SHELL_OUTPUT,
+    EVENT_SECURITY_LOCKOUT,
 )
 from src.dav.kernel.registry import ModuleRegistry
 from src.dav.modules.audio.service import AudioService
@@ -38,6 +39,7 @@ from src.dav.modules.stream_engine.service import StreamEngineService
 from src.dav.modules.telemetry.service import TelemetryService
 from src.dav.modules.telemetry.tupa_checker import TupaMetricsSnapshot
 from src.dav.modules.transport_p2p.blind_relay import normalize_pin
+from src.dav.modules.transport_p2p.crypto_pake import generate_secure_pin
 from src.dav.modules.transport_p2p.dualstack import (
     canonicalize_ip,
     format_endpoint_display,
@@ -54,6 +56,11 @@ from src.ui.bridge import DecodeWorker, EngineBridge, find_available_port
 from src.ui.glass import paint as glass_paint
 from src.ui.glass import tokens as T
 from src.ui.glass.nav_pill import FloatingNavPill
+from src.ui.glass.security_ui import (
+    HostApprovalDialog,
+    HostSessionBanner,
+    UriConnectConfirmDialog,
+)
 from src.ui.glass.sheets import SettingsSheet, StatsSheet
 from src.ui.glass.views import (
     SenderHomePage,
@@ -114,6 +121,8 @@ class DavMainWindow(QMainWindow):
     gamepad_roster_signal = Signal(list)
     gamepad_rumble_ack_signal = Signal(dict)
     client_kb_profile_signal = Signal(dict)
+    peer_approval_signal = Signal(dict)
+    security_lockout_signal = Signal(dict)
 
     def __init__(
         self,
@@ -154,10 +163,8 @@ class DavMainWindow(QMainWindow):
 
         if custom_pin:
             self.my_pin = custom_pin
-        elif auto_recv or auto_send:
-            self.my_pin = "777-888"
         else:
-            self.my_pin = f"{random.randint(100, 999)}-{random.randint(100, 999)}"
+            self.my_pin = generate_secure_pin()
 
         self.mode = "viewer"
         self.active_sheet: Optional[str] = None
@@ -183,6 +190,9 @@ class DavMainWindow(QMainWindow):
         self._applying_remote_clipboard: bool = False
         self._client_gamepad_enabled: bool = False
         self._host_gamepad_count: int = 0
+        self._approved_peer_count: int = 0
+        self._approved_peer_label: str = ""
+        self._pending_uri_target: Optional[str] = None
 
         self._conn_hint_timer = QTimer(self)
         self._conn_hint_timer.setSingleShot(True)
@@ -210,8 +220,9 @@ class DavMainWindow(QMainWindow):
         )
 
         self.peers_updated_signal.connect(self._on_peers_discovered)
+        # PIN nunca e entregue ao LAN Beacon (CRIT-03)
         self.beacon_service = self.transport_service.create_lan_beacon(
-            self.hostname, stream_port=self.default_port, pin=self.my_pin
+            self.hostname, stream_port=self.default_port, pin=""
         )
         self.beacon_service.on_peers_updated = lambda peers: self.peers_updated_signal.emit(peers)
         self.beacon_service.start()
@@ -227,6 +238,8 @@ class DavMainWindow(QMainWindow):
         self.gamepad_roster_signal.connect(self._on_gamepad_roster_event)
         self.gamepad_rumble_ack_signal.connect(self._on_gamepad_rumble_ack_event)
         self.client_kb_profile_signal.connect(self._on_client_kb_profile_event)
+        self.peer_approval_signal.connect(self._on_peer_approval_request)
+        self.security_lockout_signal.connect(self._on_security_lockout)
         self.tupa_checker.start(lambda snap: self.tupa_metrics_signal.emit(snap))
 
         self.engine.bus.subscribe(EVENT_REMOTE_PERM_CHANGED, lambda p: self.remote_perms_signal.emit(dict(p or {})))
@@ -237,8 +250,14 @@ class DavMainWindow(QMainWindow):
         self.engine.bus.subscribe(EVENT_GAMEPAD_ROSTER_CHANGED, lambda r: self.gamepad_roster_signal.emit(list(r or [])))
         self.engine.bus.subscribe(EVENT_GAMEPAD_RUMBLE_ACK, lambda a: self.gamepad_rumble_ack_signal.emit(dict(a or {})))
         self.engine.bus.subscribe(EVENT_CLIENT_KEYBOARD_PROFILE, lambda p: self.client_kb_profile_signal.emit(dict(p or {})))
+        self.engine.bus.subscribe(EVENT_PEER_APPROVAL_REQUEST, lambda req: self.peer_approval_signal.emit(dict(req or {})))
+        self.engine.bus.subscribe(EVENT_SECURITY_LOCKOUT, lambda info: self.security_lockout_signal.emit(dict(info or {})))
 
         self._init_ui()
+        self.host_banner = HostSessionBanner()
+        self.host_banner.revoke_requested.connect(self._on_panic_revoke_remote)
+        self.host_banner.stop_sharing_requested.connect(self._toggle_sender)
+        self.host_banner.hide()
 
         self.updater_service = None
         try:
@@ -267,11 +286,16 @@ class DavMainWindow(QMainWindow):
         if auto_recv:
             recv_auto_ip = "" if p2p_uri_mode else "127.0.0.1"
             self.settings_sheet.set_target(recv_auto_ip, self.default_port, self.my_pin)
+            disp_target = f"PIN {self.my_pin}" if p2p_uri_mode else f"127.0.0.1:{self.default_port}"
             self.page_viewer_idle.set_access_key(self.my_pin if p2p_uri_mode else f"127.0.0.1:{self.default_port}")
             self._set_mode("viewer")
-            QTimer.singleShot(600, self._toggle_receiver)
+            if p2p_uri_mode and os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1":
+                self._pending_uri_target = disp_target
+                QTimer.singleShot(350, self._confirm_pending_uri_connect)
+            else:
+                QTimer.singleShot(600, self._toggle_receiver)
 
-        if auto_send:
+        if auto_send and (not getattr(sys, "frozen", False)):
             self.settings_sheet.txt_send_ip.setText("127.0.0.1")
             self.settings_sheet.spn_send_port.setValue(self.target_default_port)
             self.settings_sheet.txt_send_pin.setText(self.my_pin)
@@ -370,6 +394,7 @@ class DavMainWindow(QMainWindow):
         self.settings_sheet.admin_elevation_requested.connect(lambda: self._request_admin_elevation(auto_triggered=False))
         self.settings_sheet.panic_revoke_requested.connect(self._on_panic_revoke_remote)
         self.settings_sheet.open_gamepad_tester_requested.connect(self._open_gamepad_tester_sheet)
+        self.settings_sheet.lan_beacon_toggled.connect(self._on_lan_beacon_toggled)
 
         self.stats_sheet = StatsSheet(parent=self.central_host)
         self.stats_sheet.hide()
@@ -633,30 +658,119 @@ class DavMainWindow(QMainWindow):
     def _on_canvas_remote_input(self, pkt):
         self.engine.send_remote_input(pkt)
 
+    def _on_lan_beacon_toggled(self, enabled: bool):
+        if hasattr(self, "beacon_service") and self.beacon_service:
+            self.beacon_service.set_enabled(enabled)
+        self._append_log(
+            "INFO",
+            f"[Privacidade] Descoberta LAN (UDP 9005) {'ativada' if enabled else 'desativada'}.",
+        )
+
+    def _confirm_pending_uri_connect(self):
+        target = self._pending_uri_target
+        self._pending_uri_target = None
+        if not target or self._is_closing or self.is_receiving:
+            return
+        dlg = UriConnectConfirmDialog(target, parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self._toggle_receiver()
+        else:
+            self._append_log("INFO", "Conexao via link dav:// cancelada pelo usuario.")
+
+    def _sync_host_banner(self):
+        if not hasattr(self, "host_banner") or self.host_banner is None:
+            return
+        headless_mode = (
+            os.environ.get("DAV_HEADLESS_SYNTHETIC") == "1"
+            or self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        )
+        if self.is_sending and not self._is_closing:
+            perms = self.engine.get_remote_permissions()
+            self.host_banner.update_session_state(
+                peer_count=self._approved_peer_count,
+                perms=perms,
+                audio_enabled=self.settings_sheet.chk_audio_tx.isChecked(),
+                peer_label=self._approved_peer_label,
+            )
+            if not headless_mode:
+                self.host_banner.show()
+                self.host_banner.raise_()
+        else:
+            self.host_banner.hide()
+
+    @Slot(dict)
+    def _on_peer_approval_request(self, info: dict):
+        if self._is_closing or not self.is_sending:
+            return
+        peer_id = str(info.get("peer_id") or "peer:primary")
+        peer_name = str(info.get("node_name") or "Convidado Remoto")
+        endpoint = str(info.get("endpoint") or info.get("ip") or "desconhecido")
+        mode = str(info.get("mode") or "P2P")
+        sas_code = str(info.get("sas_code") or "---")
+
+        if os.environ.get("DAV_HEADLESS_SYNTHETIC") == "1":
+            self.engine.approve_peer(peer_id)
+            return
+
+        dlg = HostApprovalDialog(
+            peer_name=peer_name,
+            peer_endpoint=endpoint,
+            route_mode=mode,
+            sas_code=sas_code,
+            timeout_sec=30,
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.decision == HostApprovalDialog.DECISION_APPROVE:
+            self.engine.approve_peer(peer_id)
+            self._approved_peer_count += 1
+            self._approved_peer_label = peer_name
+            self._sync_host_banner()
+            self._append_log(
+                "SUCCESS",
+                f"[Seguranca] Acesso aprovado pelo Host para '{peer_name}' ({endpoint} | SAS {sas_code}).",
+            )
+        else:
+            block_ip = dlg.decision == HostApprovalDialog.DECISION_BLOCK
+            self.engine.reject_peer(peer_id, block_ip=block_ip)
+            self._append_log(
+                "WARN",
+                f"[Seguranca] Acesso recusado para '{peer_name}' ({endpoint})"
+                + (" — IP bloqueado temporariamente." if block_ip else "."),
+            )
+
+    @Slot(dict)
+    def _on_security_lockout(self, info: dict):
+        if self._is_closing:
+            return
+        src_ip = str(info.get("ip") or "desconhecido")
+        self._append_log(
+            "WARN",
+            f"[Seguranca] Multiplas falhas de autenticacao PAKE de {src_ip}. "
+            "IP bloqueado por 5 minutos e PIN rotacionado.",
+        )
+        self._regenerate_pin()
+
     def _on_sender_interactive_toggled(self, enabled: bool):
+        # Politica Anti-RAT: NUNCA ativa Clipboard nem Shell nem UAC automaticamente
         snap = self.engine.set_remote_permissions(
             allow_input=enabled,
             allow_gamepad=enabled,
-            allow_clipboard=enabled,
             allow_files=enabled,
+            allow_clipboard=False if not enabled else None,
         )
         self.settings_sheet.sync_remote_permissions(snap)
         self.page_sender.set_interactive_state(enabled, admin_elevated=bool(snap.get("admin_elevated")))
         self._sync_overlay_controls_state()
+        self._sync_host_banner()
         if enabled:
             self._append_log(
                 "SUCCESS",
-                "[Modo Interativo] Área de trabalho e controles universais ativados (Ctrl+Alt+Shift+Esc para revogar).",
+                "[Modo Interativo] Controle de mouse/teclado, controles e arquivos ativados "
+                "(Ctrl+Alt+Shift+Esc revoga tudo; elevacao Admin somente por clique manual).",
             )
-            if (
-                not snap.get("admin_elevated")
-                and not self._admin_prompted_once
-                and os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1"
-            ):
-                self._admin_prompted_once = True
-                self._request_admin_elevation(auto_triggered=True)
         else:
-            self._append_log("INFO", "[Modo Interativo] Sessão retornou para Somente Visualização.")
+            self._append_log("INFO", "[Modo Interativo] Sessao retornou para Somente Visualizacao.")
 
     def _on_granular_perms_changed(self, perms: dict):
         snap = self.engine.set_remote_permissions(**perms)
@@ -669,6 +783,7 @@ class DavMainWindow(QMainWindow):
         )
         self.page_sender.set_interactive_state(any_interactive, admin_elevated=bool(snap.get("admin_elevated")))
         self._sync_overlay_controls_state()
+        self._sync_host_banner()
 
     def _request_admin_elevation(self, auto_triggered: bool = False):
         if self.engine.is_remote_admin_elevated():
@@ -697,8 +812,9 @@ class DavMainWindow(QMainWindow):
         snap = self.engine.panic_revoke_remote()
         self.settings_sheet.sync_remote_permissions(snap)
         self.page_sender.set_interactive_state(False, admin_elevated=bool(snap.get("admin_elevated")))
-        self.page_sender.flash_warning("Controle remoto revogado imediatamente (Modo Somente Vídeo).")
-        self._append_log("WARN", "[PANIC SWITCH] Todas as permissões remotas foram revogadas pelo Host.")
+        self._sync_host_banner()
+        self.page_sender.flash_warning("Controle remoto e privilegios elevados revogados imediatamente.")
+        self._append_log("WARN", "[PANIC SWITCH] Todas as permissoes remotas foram revogadas pelo Host.")
 
     @Slot(dict)
     def _on_remote_perms_event(self, perms: dict):
@@ -715,6 +831,7 @@ class DavMainWindow(QMainWindow):
             self.settings_sheet.sync_remote_permissions(perms)
             self.page_sender.set_interactive_state(any_int, admin_elevated=bool(perms.get("admin_elevated")))
             self._sync_overlay_controls_state()
+            self._sync_host_banner()
         if self.is_receiving:
             allow_in = bool(perms.get("allow_input"))
             allow_gp = bool(perms.get("allow_gamepad"))
@@ -800,7 +917,13 @@ class DavMainWindow(QMainWindow):
             return
         self.view_workspace.update_file_status(info)
         if info.get("stage") == "completed":
-            self._append_log("SUCCESS", f"[Arquivo P2P] Arquivo recebido com sucesso: {info.get('filename')}")
+            if info.get("quarantined"):
+                self._append_log(
+                    "WARN",
+                    f"[Seguranca] Arquivo executavel/script recebido em quarentena (.bloqueado): {info.get('filename')}",
+                )
+            else:
+                self._append_log("SUCCESS", f"[Arquivo P2P] Arquivo recebido com sucesso: {info.get('filename')}")
 
     @Slot(str)
     def _on_remote_shell_event(self, out_text: str):
@@ -1029,8 +1152,8 @@ class DavMainWindow(QMainWindow):
         cb = QApplication.clipboard()
         if cb:
             cb.setText(self.my_pin)
-        self.page_sender.flash_copied(f"Chave copiada: {self.my_pin}")
-        self._append_log("INFO", f"Chave de acesso copiada: {self.my_pin}")
+        self.page_sender.flash_copied("Chave copiada para a area de transferencia")
+        self._append_log("INFO", "Chave de acesso copiada (oculta nos registros por privacidade).")
 
     def _copy_ipv6_direct_link(self):
         v6 = self._sender_global_ipv6 or get_local_ipv6()
@@ -1044,15 +1167,15 @@ class DavMainWindow(QMainWindow):
         if cb:
             cb.setText(uri)
         self.page_sender.flash_copied("Link Direto IPv6 copiado!")
-        self._append_log("INFO", f"[IPv6 Direto] Link P2P copiado (sem servidor): {uri}")
+        self._append_log("INFO", f"[IPv6 Direto] Link P2P copiado para [{v6}]:{v6_port} (PIN oculto no log).")
 
     def _copy_invite_uri(self):
         uri = f"dav://connect/{self.my_pin}"
         cb = QApplication.clipboard()
         if cb:
             cb.setText(uri)
-        self.page_sender.flash_copied(f"Convite copiado: {uri}")
-        self._append_log("INFO", f"Link de convite copiado: {uri}")
+        self.page_sender.flash_copied("Convite dav:// copiado!")
+        self._append_log("INFO", "Link de convite dav:// copiado (PIN oculto nos registros).")
 
     # ------------------------------------------------------------------------
     # AUXILIARES DE DIAGNOSTICO E ATUALIZACAO
@@ -1079,7 +1202,7 @@ class DavMainWindow(QMainWindow):
                 "packets_count": getattr(self, "pkts_count", 0),
             }
             route_info = {
-                "active_pin": getattr(self, "my_pin", ""),
+                "pin_configured": bool(getattr(self, "my_pin", "")),
                 "local_ip": getattr(self, "local_ip", ""),
                 "default_port": getattr(self, "default_port", 9000),
                 "is_receiving": getattr(self, "is_receiving", False),
@@ -1174,6 +1297,8 @@ class DavMainWindow(QMainWindow):
     # ------------------------------------------------------------------------
     def _fail_receiver(self, message: str):
         self._conn_hint_timer.stop()
+        if hasattr(self, "host_banner") and self.host_banner:
+            self.host_banner.close()
         if hasattr(self, "audio_player") and self.audio_player:
             self.audio_player.stop()
         self._waiting_first_frame = False
@@ -1378,6 +1503,8 @@ class DavMainWindow(QMainWindow):
                 self._active_p2p_client = None
             self.engine.stop()
             self.is_sending = False
+            self._approved_peer_count = 0
+            self._approved_peer_label = ""
             self.settings_sheet.set_sending_state(False)
             self.page_sender.set_sending_state(False)
             self.nav_pill.set_live(False)
@@ -1385,6 +1512,7 @@ class DavMainWindow(QMainWindow):
                 self.nav_pill.set_swap_tooltip("Alternar para Modo Espectador")
             self.beacon_service.update_status(False)
             self._sync_overlay_controls_state()
+            self._sync_host_banner()
             self._append_log("INFO", "Compartilhamento de tela encerrado.")
             return
 
@@ -1455,6 +1583,7 @@ class DavMainWindow(QMainWindow):
             on_p2p_event=_on_tx_p2p_locked,
             on_log=lambda lvl, msg: self.bridge.log_message.emit(lvl, msg),
             audio_enabled=self.settings_sheet.chk_audio_tx.isChecked(),
+            require_host_approval=(os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1"),
         )
         if not success:
             err = f"Falha ao iniciar o Transmissor ({target_ip}:{target_port})."
@@ -1483,8 +1612,9 @@ class DavMainWindow(QMainWindow):
         if self.mode == "sender":
             self.nav_pill.set_swap_tooltip("Encerre a transmissão antes de alternar de modo")
         self._sync_overlay_controls_state()
-        self.beacon_service.update_status(True, pin=pin)
-        dest_str = f"{target_ip}:{target_port}" if target_ip else f"Modo P2P Universal (PIN: {pin})"
+        self._sync_host_banner()
+        self.beacon_service.update_status(True)
+        dest_str = f"{target_ip}:{target_port}" if target_ip else "Modo P2P Universal (PIN protegido)"
         self._append_log("INFO", f"Transmissor iniciado ({dest_str}).")
 
         def _bg_register_sender():
@@ -1519,7 +1649,7 @@ class DavMainWindow(QMainWindow):
                     node_name = peer.get("node_name", "Receptor Remoto")
                     _emit_log(
                         "INFO",
-                        f"[P2P] Receptor '{node_name}' solicitou conexão via PIN '{pin}'. Iniciando Hole-Punching...",
+                        f"[P2P] Receptor '{node_name}' solicitou conexao via PIN. Aguardando handshake e aprovacao do Host...",
                     )
                     self.engine.pair_sender_peer(
                         peer_info=peer,
@@ -1536,6 +1666,13 @@ class DavMainWindow(QMainWindow):
                 )
                 if self._is_closing or not self.is_sending or session_epoch != self._sender_session_epoch:
                     p2p.stop()
+                    return
+                if reg and reg.get("status") == "conflict":
+                    _emit_log(
+                        "WARN",
+                        "[P2P] PIN selecionado ja esta em uso no Rendezvous. Gere um novo PIN para continuar.",
+                    )
+                    self._rendezvous_online = True
                     return
                 if reg:
                     self._rendezvous_online = True
@@ -1556,11 +1693,11 @@ class DavMainWindow(QMainWindow):
                         )
                         _emit_log(
                             "INFO",
-                            f"[IPv6 Direto] Endereço global ativo: dav://[{pub_v6}]:{pub_v6_p}/{pin}",
+                            f"[IPv6 Direto] Endereco global ativo em [{pub_v6}]:{pub_v6_p}.",
                         )
                     _emit_log(
                         "SUCCESS",
-                        f"[P2P] PIN '{pin}' ativo no Rendezvous (Endpoint Público: {pub_ep_str} · NAT: {nat_str}).",
+                        f"[P2P] Sessao ativa no Rendezvous (Endpoint Publico: {pub_ep_str} · NAT: {nat_str}).",
                     )
                 else:
                     self._rendezvous_online = False
@@ -1575,12 +1712,12 @@ class DavMainWindow(QMainWindow):
                         )
                         _emit_log(
                             "WARN",
-                            f"[P2P] Rendezvous indisponível; use 'Copiar Link Direto IPv6' (dav://[{pub_v6}]:{pub_v6_p}/{pin}) ou Beacon LAN.",
+                            f"[P2P] Rendezvous indisponivel; use 'Copiar Link Direto IPv6' ([{pub_v6}]:{pub_v6_p}).",
                         )
                     else:
                         _emit_log(
                             "WARN",
-                            "[P2P] Servidor Rendezvous indisponível no momento; pareamento por PIN permanece ativo na rede local (Beacon LAN).",
+                            "[P2P] Servidor Rendezvous indisponivel no momento; use IP direto na rede local + PIN.",
                         )
             except Exception as exc:
                 _emit_log("DEBUG", f"[P2P] Aviso no registro assíncrono: {exc}")
@@ -1730,12 +1867,12 @@ class DavMainWindow(QMainWindow):
             self._append_log("WARN", "Nenhum host ativo respondeu na sub-rede local.")
 
     def _regenerate_pin(self):
-        self.my_pin = f"{random.randint(100, 999)}-{random.randint(100, 999)}"
+        self.my_pin = generate_secure_pin()
         self.settings_sheet.update_pin(self.my_pin)
         self.settings_sheet.txt_recv_pin.setText(self.my_pin)
-        self.beacon_service.update_status(self.is_sending, self.my_pin)
-        self.page_sender.flash_copied(f"Novo PIN gerado: {self.my_pin}")
-        self._append_log("INFO", f"Novo código PIN gerado: {self.my_pin}")
+        self.beacon_service.update_status(self.is_sending)
+        self.page_sender.flash_copied("Novo PIN criptografico gerado")
+        self._append_log("INFO", "Novo codigo PIN criptografico gerado (oculto nos registros).")
 
     def _check_firewall_status(self):
         try:
@@ -1780,10 +1917,16 @@ class DavMainWindow(QMainWindow):
                 if os.path.isfile(ps_script):
                     params = f'-NoProfile -ExecutionPolicy Bypass -File "{ps_script}"'
                 else:
+                    exe_scope = (
+                        f' program="{os.path.abspath(sys.executable)}"'
+                        if getattr(sys, "frozen", False)
+                        else ""
+                    )
                     inline_cmd = (
                         'netsh advfirewall firewall delete rule name="DA-V Video Streaming" | Out-Null; '
-                        'netsh advfirewall firewall add rule name="DA-V Video Streaming" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=any | Out-Null; '
-                        'netsh advfirewall firewall add rule name="DA-V LAN Beacon" dir=in action=allow protocol=UDP localport=9005 profile=any | Out-Null'
+                        'netsh advfirewall firewall delete rule name="DA-V LAN Beacon" | Out-Null; '
+                        f'netsh advfirewall firewall add rule name="DA-V Video Streaming" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=private{exe_scope} | Out-Null; '
+                        f'netsh advfirewall firewall add rule name="DA-V LAN Beacon" dir=in action=allow protocol=UDP localport=9005 profile=private remoteip=localsubnet{exe_scope} | Out-Null'
                     )
                     params = f'-NoProfile -ExecutionPolicy Bypass -Command "{inline_cmd}"'
                 ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 1)
@@ -1826,6 +1969,8 @@ class DavMainWindow(QMainWindow):
         if hasattr(self, "beacon_service") and self.beacon_service:
             self.beacon_service.on_peers_updated = None
             self.beacon_service.stop()
+        if hasattr(self, "host_banner") and self.host_banner:
+            self.host_banner.close()
         if hasattr(self, "audio_player") and self.audio_player:
             self.audio_player.stop()
         if hasattr(self, "engine") and self.engine:

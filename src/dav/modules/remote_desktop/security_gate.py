@@ -18,11 +18,64 @@ from __future__ import annotations
 
 import collections
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, Optional, Tuple
 
 from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket, WsMsgType
+
+
+def is_remote_shell_policy_enabled() -> bool:
+    """
+    Politica Anti-RAT (CRIT-05): Terminal remoto oculto desativado por padrao na distribuicao.
+    Pode ser habilitado apenas via variavel de ambiente explicita `DAV_ENABLE_REMOTE_SHELL=1`.
+    """
+    return os.environ.get("DAV_ENABLE_REMOTE_SHELL", "").strip() == "1"
+
+
+class SecurityAuditLog:
+    """Trilha local imutavel de eventos de seguranca do Host (JSONL, sem PINs ou segredos)."""
+
+    _lock = threading.Lock()
+
+    @classmethod
+    def default_log_path(cls) -> Path:
+        if sys.platform == "win32":
+            base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "DA-V"
+        else:
+            base = Path.home() / ".local" / "share" / "dav"
+        return base / "security_audit.log"
+
+    @classmethod
+    def record(
+        cls,
+        event: str,
+        details: Optional[Dict[str, Any]] = None,
+        log_path: Optional[Path] = None,
+    ) -> None:
+        try:
+            target = log_path or cls.default_log_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "event": str(event),
+                "details": details or {},
+            }
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
+            with cls._lock:
+                with open(target, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(target, 0o600)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
 
 
 @dataclass
@@ -67,7 +120,10 @@ class WorkspacePermissions:
 
 
 class SecurityGate:
-    """Validador O(1) de permissoes, deduplicador de transicoes 2x e limitador Token-Bucket."""
+    """
+    Validador O(1) de permissoes por peer, deduplicador de transicoes 2x,
+    pausa por prioridade fisica do Host e limitador Token-Bucket.
+    """
 
     def __init__(
         self,
@@ -75,13 +131,23 @@ class SecurityGate:
         max_events_per_sec: float = 2400.0,
         burst_capacity: float = 240.0,
         on_revoke: Optional[Callable[[], None]] = None,
+        allow_shell_policy: Optional[bool] = None,
     ):
         self._lock = threading.Lock()
-        self._perms = initial_perms or WorkspacePermissions()
+        self._allow_shell_policy = (
+            is_remote_shell_policy_enabled()
+            if allow_shell_policy is None
+            else bool(allow_shell_policy)
+        )
+        perms = initial_perms or WorkspacePermissions()
+        if not self._allow_shell_policy or perms.admin_elevated:
+            perms.allow_shell = False
+        self._perms = perms
         self._rate = max(50.0, float(max_events_per_sec))
         self._capacity = max(20.0, float(burst_capacity))
         self._tokens = self._capacity
         self._last_refill = time.monotonic()
+        self._host_override_until: float = 0.0
         self._recent_transitions: Deque[Tuple[int, int, int, int]] = collections.deque(maxlen=128)
         self._recent_set = set()
         self._on_revoke = on_revoke
@@ -90,9 +156,23 @@ class SecurityGate:
         self.revoke_count: int = 0
 
     @property
+    def shell_policy_enabled(self) -> bool:
+        return self._allow_shell_policy
+
+    @property
     def permissions(self) -> WorkspacePermissions:
         with self._lock:
             return WorkspacePermissions(**self._perms.to_dict())
+
+    @property
+    def is_host_override_active(self) -> bool:
+        return time.monotonic() < self._host_override_until
+
+    def notify_local_host_activity(self, pause_sec: float = 2.0, now_mono: Optional[float] = None) -> None:
+        """Pausa injeção remota de mouse/teclado ao detectar ação física local do Host."""
+        now = now_mono if now_mono is not None else time.monotonic()
+        with self._lock:
+            self._host_override_until = max(self._host_override_until, now + max(0.2, float(pause_sec)))
 
     def update_permissions(self, **kwargs: Any) -> WorkspacePermissions:
         with self._lock:
@@ -106,18 +186,23 @@ class SecurityGate:
             ):
                 if key in kwargs and kwargs[key] is not None:
                     setattr(self._perms, key, bool(kwargs[key]))
+            # Invariante Anti-RAT: shell remoto bloqueado por politica padrao ou sob privilegio Admin
+            if not self._allow_shell_policy or self._perms.admin_elevated:
+                self._perms.allow_shell = False
             return WorkspacePermissions(**self._perms.to_dict())
 
     def panic_revoke_all(self) -> WorkspacePermissions:
-        """Revoga imediatamente todas as permissoes interativas (atalho Ctrl+Alt+Shift+Esc)."""
+        """Revoga imediatamente todas as permissoes interativas e desativa privilegio elevado."""
         with self._lock:
             self._perms.allow_input = False
             self._perms.allow_gamepad = False
             self._perms.allow_clipboard = False
             self._perms.allow_files = False
             self._perms.allow_shell = False
+            self._perms.admin_elevated = False
             self.revoke_count += 1
             snap = WorkspacePermissions(**self._perms.to_dict())
+        SecurityAuditLog.record("panic_revoke_all", {"revoke_count": self.revoke_count})
         if self._on_revoke is not None:
             try:
                 self._on_revoke()
@@ -133,6 +218,9 @@ class SecurityGate:
                     return False
             else:
                 if not self._perms.allow_input:
+                    self.blocked_packets += 1
+                    return False
+                if pkt.ev_type != EvType.RELEASE_ALL and time.monotonic() < self._host_override_until:
                     self.blocked_packets += 1
                     return False
 
@@ -167,6 +255,7 @@ class SecurityGate:
                 WsMsgType.CLIENT_INPUT_PROFILE,
                 WsMsgType.GAMEPAD_ROSTER,
                 WsMsgType.GAMEPAD_RUMBLE_ACK,
+                WsMsgType.PLI_REQ,
             ):
                 return True
             if msg_type == WsMsgType.GAMEPAD_RUMBLE:
@@ -176,7 +265,7 @@ class SecurityGate:
             elif msg_type in (WsMsgType.FILE_META, WsMsgType.FILE_CHUNK, WsMsgType.FILE_DONE):
                 ok = self._perms.allow_files
             elif msg_type in (WsMsgType.SHELL_STDIN, WsMsgType.SHELL_STDOUT, WsMsgType.SHELL_RESIZE):
-                ok = self._perms.allow_shell
+                ok = bool(self._allow_shell_policy and self._perms.allow_shell and not self._perms.admin_elevated)
             else:
                 ok = False
             if not ok:

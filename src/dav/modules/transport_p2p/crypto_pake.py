@@ -16,10 +16,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import secrets
 import struct
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
@@ -29,22 +30,99 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-MAGIC_PAKE_SYN = b"DAV_P2P_SYN2"  # 12B magic + 4B tag + 1B role + 16B nonce + 32B share = 65B
+MAGIC_PAKE_SYN = b"DAV_P2P_SYN2"  # 12B magic + 4B proto tag + 1B role + 16B nonce + 32B share = 65B
 MAGIC_PAKE_ACK = b"DAV_P2P_ACK2"  # + 16B confirm_mac = 81B
+PAKE_PROTOCOL_TAG = b"DAV5"       # Tag constante de protocolo (0 bits derivados do PIN -> elimina ataque offline)
 
 _CURVE25519_P = (1 << 255) - 19
 _CURVE25519_A = 486662
 _ALL_ZERO_32 = b"\x00" * 32
+_SAS_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def generate_secure_pin() -> str:
+    """Gera PIN de 6 digitos no formato XXX-XXX usando CSPRNG (`secrets`)."""
+    p1 = 100 + secrets.randbelow(900)
+    p2 = 100 + secrets.randbelow(900)
+    return f"{p1:03d}-{p2:03d}"
 
 
 def normalize_pin_str(pin: str) -> str:
     return str(pin or "").replace("-", "").replace(" ", "").strip()
 
 
-def pin_tag(pin: str) -> bytes:
-    """Identificador curto nao-reversivel de 4 bytes para roteamento multi-candidato."""
-    clean = normalize_pin_str(pin).encode("utf-8")
-    return hashlib.sha256(b"DAV-PIN-TAG-v5|" + clean).digest()[:4]
+def pin_tag(_pin: str = "") -> bytes:
+    """
+    Tag constante de protocolo de 4 bytes no cabecalho PAKE.
+    Nunca deriva bits do PIN para impedir quebra offline por dicionario (CRIT-02).
+    """
+    return PAKE_PROTOCOL_TAG
+
+
+def _format_sas_code(sas_bytes: bytes) -> str:
+    """Formata 6 caracteres legiveis (XXX-XXX) a partir de bytes derivados via HKDF."""
+    chars = [_SAS_ALPHABET[b % len(_SAS_ALPHABET)] for b in sas_bytes[:6]]
+    return f"{''.join(chars[:3])}-{''.join(chars[3:6])}"
+
+
+class PakeRateLimiter:
+    """Limitador deslizante de falhas PAKE e blocklist temporaria por IP."""
+
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_sec: float = 60.0,
+        lockout_sec: float = 300.0,
+    ):
+        self._max_failures = max(1, int(max_failures))
+        self._window_sec = max(5.0, float(window_sec))
+        self._lockout_sec = max(10.0, float(lockout_sec))
+        self._failures: Dict[str, List[float]] = {}
+        self._blocked_until: Dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def is_blocked(self, ip: str, now_mono: Optional[float] = None) -> bool:
+        if not ip:
+            return False
+        now = now_mono if now_mono is not None else time.monotonic()
+        with self._lock:
+            until = self._blocked_until.get(ip, 0.0)
+            if until > now:
+                return True
+            if until > 0.0:
+                self._blocked_until.pop(ip, None)
+            return False
+
+    def block_ip(self, ip: str, duration_sec: Optional[float] = None, now_mono: Optional[float] = None) -> None:
+        if not ip:
+            return
+        now = now_mono if now_mono is not None else time.monotonic()
+        dur = self._lockout_sec if duration_sec is None else max(1.0, float(duration_sec))
+        with self._lock:
+            self._blocked_until[ip] = max(self._blocked_until.get(ip, 0.0), now + dur)
+
+    def record_failure(self, ip: str, now_mono: Optional[float] = None) -> bool:
+        """Registra falha de autenticacao para `ip`. Retorna True se disparou lockout."""
+        if not ip:
+            return False
+        now = now_mono if now_mono is not None else time.monotonic()
+        cutoff = now - self._window_sec
+        with self._lock:
+            hist = [ts for ts in self._failures.get(ip, []) if ts >= cutoff]
+            hist.append(now)
+            self._failures[ip] = hist
+            if len(hist) >= self._max_failures:
+                self._blocked_until[ip] = now + self._lockout_sec
+                self._failures.pop(ip, None)
+                return True
+            return False
+
+    def reset_ip(self, ip: str) -> None:
+        if not ip:
+            return
+        with self._lock:
+            self._failures.pop(ip, None)
+            self._blocked_until.pop(ip, None)
 
 
 def map_pin_to_curve25519_u(pin: str) -> bytes:
@@ -196,12 +274,18 @@ class PakeSession:
     Opera em 1 RTT sobre os proprios pacotes SYN2 / ACK2 de Hole-Punching sem expor o PIN.
     """
 
-    def __init__(self, role: str, pin: str):
+    def __init__(
+        self,
+        role: str,
+        pin: str,
+        max_failed_attempts: int = 5,
+        lockout_sec: float = 300.0,
+    ):
         if role not in ("S", "R"):
             raise ValueError("role deve ser 'S' (Sender) ou 'R' (Receiver).")
         self.role = role
         self.pin = normalize_pin_str(pin)
-        self.tag = pin_tag(self.pin)
+        self.tag = PAKE_PROTOCOL_TAG
 
         self._g_bytes = map_pin_to_curve25519_u(self.pin)
         self._g_pub = X25519PublicKey.from_public_bytes(self._g_bytes)
@@ -215,9 +299,18 @@ class PakeSession:
         self._derived: Optional[dict] = None
         self.confirmed: bool = False
         self.cipher: Optional[PacketCipher] = None
+        self.sas_code: str = ""
         self.confirmed_at_mono: float = 0.0
         self.last_valid_rx_mono: float = 0.0
+        self.failed_attempts: int = 0
+        self.max_failed_attempts: int = max(1, int(max_failed_attempts))
+        self.lockout_sec: float = max(5.0, float(lockout_sec))
+        self.lockout_until_mono: float = 0.0
         self._lock = threading.Lock()
+
+    @property
+    def is_locked_out(self) -> bool:
+        return time.monotonic() < self.lockout_until_mono
 
     def mark_valid_rx(self, now_mono: Optional[float] = None) -> None:
         """Registra trafego AEAD autenticado valido para blindar a sessao contra SYN2 espurio."""
@@ -263,12 +356,12 @@ class PakeSession:
             tx_part = peer_nonce + peer_share
             rx_part = self.local_nonce + self.local_share
 
-        transcript = b"DAV-CPACE-v5|" + tx_part + rx_part + self.tag
+        transcript = b"DAV-CPACE-v5.3|" + tx_part + rx_part + self.tag
         pin_hash = hashlib.sha256(b"DAV-PIN-IKM-v5|" + self.pin.encode("utf-8")).digest()
 
         hkdf = HKDF(
             algorithm=hashes.SHA256(),
-            length=120,
+            length=128,
             salt=b"DAV-HKDF-SALT-v5",
             info=transcript,
         )
@@ -279,10 +372,12 @@ class PakeSession:
         salt_rx = okm[76:88]
         conf_tx = okm[88:104]
         conf_rx = okm[104:120]
+        sas_raw = okm[120:128]
 
         self.peer_nonce = peer_nonce
         self.peer_share = peer_share
         self._shared_z = z
+        self.sas_code = _format_sas_code(sas_raw)
         self._derived = {
             "key_tx": key_tx,
             "key_rx": key_rx,
@@ -290,6 +385,7 @@ class PakeSession:
             "salt_rx": salt_rx,
             "conf_tx": conf_tx,
             "conf_rx": conf_rx,
+            "sas_code": self.sas_code,
         }
         if self.role == "S":
             self.cipher = PacketCipher(key_tx, key_rx, salt_tx, salt_rx)
@@ -301,8 +397,12 @@ class PakeSession:
         """
         Processa pacote MAGIC_PAKE_SYN ou MAGIC_PAKE_ACK recebido do peer.
         Retorna (valido, ack_para_responder, recem_confirmado).
+        Aplica lockout apos `max_failed_attempts` tentativas invalidas de ACK2.
         """
         if not data:
+            return False, None, False
+
+        if time.monotonic() < self.lockout_until_mono:
             return False, None, False
 
         is_syn = data.startswith(MAGIC_PAKE_SYN) and len(data) == 65
@@ -321,10 +421,13 @@ class PakeSession:
             return False, None, False
 
         with self._lock:
+            now_m = time.monotonic()
+            if now_m < self.lockout_until_mono:
+                return False, None, False
+
             if self.peer_nonce != p_nonce or self.peer_share != p_share or self._derived is None:
                 # Blindagem contra SYN2/ACK2 espurios durante sessao ativa confirmada (ex: polls duplicados)
                 if self.confirmed and self.peer_nonce is not None:
-                    now_m = time.monotonic()
                     active_anchor = max(self.last_valid_rx_mono, self.confirmed_at_mono)
                     if (now_m - active_anchor) < 4.0:
                         return False, None, False
@@ -336,10 +439,20 @@ class PakeSession:
             if is_ack and p_conf is not None and self._derived is not None:
                 expected_peer_conf = self._derived["conf_rx"] if self.role == "S" else self._derived["conf_tx"]
                 if not hmac.compare_digest(p_conf, expected_peer_conf):
+                    self.failed_attempts += 1
+                    # Descarta estado derivado invalido para impedir sessao semiaberta
+                    if not self.confirmed:
+                        self.cipher = None
+                        self._derived = None
+                        self.peer_nonce = None
+                        self.peer_share = None
+                        self.sas_code = ""
+                    if self.failed_attempts >= self.max_failed_attempts:
+                        self.lockout_until_mono = now_m + self.lockout_sec
                     return False, None, False
                 if not self.confirmed:
                     self.confirmed = True
-                    now_m = time.monotonic()
+                    self.failed_attempts = 0
                     self.confirmed_at_mono = now_m
                     self.last_valid_rx_mono = max(self.last_valid_rx_mono, now_m)
                     newly_confirmed = True

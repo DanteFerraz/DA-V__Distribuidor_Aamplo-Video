@@ -118,17 +118,19 @@ class DataPlaneSender:
         if pkt.startswith(MAGIC_PAKE_SYN) or pkt.startswith(MAGIC_PAKE_ACK):
             valid, reply_ack, newly_confirmed = self.pake.process_control(pkt)
             if not valid:
+                if self.pake.is_locked_out:
+                    return "pake_locked", None
                 return "ignored", None
             if newly_confirmed:
                 return "pake_confirmed", reply_ack
             return "pake_ack", reply_ack
 
         cipher = self.pake.cipher
-        if cipher is not None:
+        if cipher is not None and self.pake.confirmed:
             opened = unpack_and_decrypt(pkt, aead_cipher=cipher, enforce_replay=True)
             if opened is not None:
                 hdr, plaintext = opened
-                # Confirma e renova timestamp de trafego AEAD valido (blindagem contra SYN2 espurio)
+                # Renova timestamp apenas apos autenticacao AEAD ChaCha20-Poly1305 valida
                 self.pake.mark_valid_rx()
                 if hdr.payload_type == PT_INPUT:
                     return "remote_input", plaintext

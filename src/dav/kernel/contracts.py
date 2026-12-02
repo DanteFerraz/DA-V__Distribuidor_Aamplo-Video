@@ -31,6 +31,8 @@ EVENT_REMOTE_INPUT_METRICS = "remote.input_metrics"
 EVENT_GAMEPAD_ROSTER_CHANGED = "input.gamepad_roster_changed"
 EVENT_GAMEPAD_RUMBLE_ACK = "input.gamepad_rumble_ack"
 EVENT_CLIENT_KEYBOARD_PROFILE = "input.client_keyboard_profile"
+EVENT_PEER_APPROVAL_REQUEST = "security.peer_approval_request"
+EVENT_SECURITY_LOCKOUT = "security.pake_lockout"
 
 
 @runtime_checkable

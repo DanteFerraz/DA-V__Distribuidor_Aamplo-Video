@@ -288,15 +288,16 @@ def unpack_and_decrypt(
     enforce_replay: bool = True,
 ) -> Optional[Tuple[HeaderData, bytes]]:
     """
-    Faz parsing e verificacao criptografica integral do datagrama.
-    Rejeita qualquer pacote adulterado, com chave errada ou fora da janela anti-replay.
+    Faz parsing e verificacao criptografica integral do datagrama (Fail-Closed).
+    Quando `aead_cipher` e fornecido, exige obrigatoriamente `FLAG_AEAD` e tag Poly1305 valida,
+    rejeitando qualquer tentativa de downgrade para texto claro (`flags=0`) ou XOR legado.
     """
     hdr = unpack_header(data)
     if hdr is None:
         return None
 
-    if hdr.is_aead:
-        if aead_cipher is None:
+    if aead_cipher is not None:
+        if not hdr.is_aead:
             return None
         need_len = DAV_HEADER_SIZE + hdr.payload_len + DAV_AEAD_TAG_SIZE
         if len(data) < need_len:
@@ -310,11 +311,17 @@ def unpack_and_decrypt(
             return None
         return hdr, pt
 
+    if hdr.is_aead:
+        return None
+
     raw_chunk = data[DAV_HEADER_SIZE : DAV_HEADER_SIZE + hdr.payload_len]
-    if hdr.is_encrypted:
-        if key_vector is None:
+    if key_vector is not None:
+        if not hdr.is_encrypted:
             return None
         arr = np.frombuffer(raw_chunk, dtype=np.uint8)
         return hdr, np.bitwise_xor(arr, key_vector[: len(raw_chunk)]).tobytes()
+
+    if hdr.is_encrypted:
+        return None
 
     return hdr, raw_chunk

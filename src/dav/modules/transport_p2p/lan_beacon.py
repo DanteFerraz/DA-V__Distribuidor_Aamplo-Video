@@ -75,12 +75,14 @@ def get_local_ip() -> str:
 class LanBeaconService:
     """Servico de descoberta local via Broadcast UDP, Varredura Ativa /24 e Ping-Pong."""
 
-    def __init__(self, node_name: str, stream_port: int = 9000, pin: str = "123456"):
+    def __init__(self, node_name: str, stream_port: int = 9000, pin: str = ""):
         self.node_name = node_name
         self.stream_port = stream_port
-        self.pin = pin
+        # PIN nunca e armazenado nem anunciado via LAN Beacon (CRIT-03)
+        self.pin = ""
         self.local_ip = get_local_ip()
         self.is_sharing = False
+        self.enabled = True
         self.running = False
         self._stop_evt = threading.Event()
 
@@ -90,6 +92,14 @@ class LanBeaconService:
 
         self._listen_sock: Optional[socket.socket] = None
         self._threads: List[threading.Thread] = []
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Ativa ou desativa anuncios e escuta do Beacon LAN (UDP 9005)."""
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            with self._lock:
+                self.discovered_peers.clear()
+            self._notify_update()
 
     def start(self):
         if self.running:
@@ -114,8 +124,6 @@ class LanBeaconService:
         for t in self._threads:
             t.start()
 
-        self.trigger_subnet_sweep()
-
     def stop(self):
         self.running = False
         self._stop_evt.set()
@@ -131,24 +139,33 @@ class LanBeaconService:
         self._threads.clear()
 
     def update_status(self, is_sharing: bool, pin: Optional[str] = None):
-        self.is_sharing = is_sharing
-        if pin is not None:
-            self.pin = pin
+        self.is_sharing = bool(is_sharing)
+        self.pin = ""
 
     def trigger_subnet_sweep(self):
+        if not self.enabled:
+            return
         t = threading.Thread(target=self._run_subnet_sweep, daemon=True, name="Subnet-Sweep")
         t.start()
 
-    def _run_subnet_sweep(self):
-        ifaces = get_all_active_ipv4_interfaces()
-        payload = json.dumps({
-            "magic": PING_MAGIC,
+    def build_public_payload(self, magic: str, include_ts: bool = False) -> bytes:
+        """Constroi anuncio LAN estritamente publico — NUNCA inclui PIN ou segredos."""
+        body: Dict[str, object] = {
+            "magic": magic,
             "node_name": self.node_name,
             "ip": self.local_ip,
             "port": self.stream_port,
-            "pin": self.pin,
             "is_sharing": self.is_sharing,
-        }).encode("utf-8")
+        }
+        if include_ts:
+            body["timestamp"] = time.time()
+        return json.dumps(body).encode("utf-8")
+
+    def _run_subnet_sweep(self):
+        if not self.enabled:
+            return
+        ifaces = get_all_active_ipv4_interfaces()
+        payload = self.build_public_payload(PING_MAGIC, include_ts=False)
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -181,29 +198,22 @@ class LanBeaconService:
     def _broadcast_loop(self):
         while self.running:
             try:
-                ifaces = get_all_active_ipv4_interfaces()
-                payload = json.dumps({
-                    "magic": BEACON_MAGIC,
-                    "node_name": self.node_name,
-                    "ip": self.local_ip,
-                    "port": self.stream_port,
-                    "pin": self.pin,
-                    "is_sharing": self.is_sharing,
-                    "timestamp": time.time(),
-                }).encode("utf-8")
+                if self.enabled and self.is_sharing:
+                    ifaces = get_all_active_ipv4_interfaces()
+                    payload = self.build_public_payload(BEACON_MAGIC, include_ts=True)
 
-                for iface_name, iface_ip, bcast in ifaces:
-                    if iface_ip.startswith("169.254.") or iface_ip.startswith("127."):
-                        continue
-                    try:
-                        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                        sock.bind((iface_ip, 0))
-                        sock.sendto(payload, (bcast, BEACON_PORT))
-                        sock.sendto(payload, ("255.255.255.255", BEACON_PORT))
-                        sock.close()
-                    except Exception:
-                        pass
+                    for iface_name, iface_ip, bcast in ifaces:
+                        if iface_ip.startswith("169.254.") or iface_ip.startswith("127."):
+                            continue
+                        try:
+                            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                            sock.bind((iface_ip, 0))
+                            sock.sendto(payload, (bcast, BEACON_PORT))
+                            sock.sendto(payload, ("255.255.255.255", BEACON_PORT))
+                            sock.close()
+                        except Exception:
+                            pass
             except Exception:
                 pass
             if self._stop_evt.wait(timeout=2.0):
@@ -217,7 +227,7 @@ class LanBeaconService:
                 continue
             try:
                 data, addr = self._listen_sock.recvfrom(4096)
-                if not data:
+                if not data or not self.enabled:
                     continue
                 obj = json.loads(data.decode("utf-8"))
                 magic = obj.get("magic")
@@ -226,17 +236,18 @@ class LanBeaconService:
                     continue
 
                 peer_ip = canonicalize_ip(obj.get("ip") or addr[0])
-                peer_port = obj.get("port", 9000)
+                peer_port = int(obj.get("port", 9000))
+                if peer_port <= 0 or peer_port > 65535:
+                    continue
 
                 all_local_ips = [a[1] for a in get_all_active_ipv4_interfaces()]
                 if peer_ip in all_local_ips and peer_port == self.stream_port:
                     continue
 
-                peer_pin = obj.get("pin", "")
-                peer_key = format_endpoint_display(peer_ip, int(peer_port))
+                peer_key = format_endpoint_display(peer_ip, peer_port)
                 now = time.time()
-                is_sharing = obj.get("is_sharing", False)
-                node_name = obj.get("node_name", "Desconhecido")
+                is_sharing = bool(obj.get("is_sharing", False))
+                node_name = str(obj.get("node_name", "Desconhecido"))[:64]
                 changed = False
 
                 with self._lock:
@@ -246,7 +257,6 @@ class LanBeaconService:
                     elif (
                         prev.get("is_sharing") != is_sharing
                         or prev.get("node_name") != node_name
-                        or prev.get("pin") != peer_pin
                     ):
                         changed = True
 
@@ -254,7 +264,6 @@ class LanBeaconService:
                         "node_name": node_name,
                         "ip": peer_ip,
                         "port": peer_port,
-                        "pin": peer_pin,
                         "is_sharing": is_sharing,
                         "last_seen": now,
                     }
@@ -262,16 +271,8 @@ class LanBeaconService:
                 if changed:
                     self._notify_update()
 
-                if magic == PING_MAGIC:
-                    pong_payload = json.dumps({
-                        "magic": PONG_MAGIC,
-                        "node_name": self.node_name,
-                        "ip": self.local_ip,
-                        "port": self.stream_port,
-                        "pin": self.pin,
-                        "is_sharing": self.is_sharing,
-                        "timestamp": now,
-                    }).encode("utf-8")
+                if magic == PING_MAGIC and self.is_sharing:
+                    pong_payload = self.build_public_payload(PONG_MAGIC, include_ts=True)
                     try:
                         self._listen_sock.sendto(pong_payload, (addr[0], BEACON_PORT))
                     except Exception:
@@ -301,13 +302,8 @@ class LanBeaconService:
             return list(self.discovered_peers.values())
 
     def find_peer_by_pin(self, pin: str) -> Optional[dict]:
-        """Localiza um peer na rede local pelo codigo PIN (ignora hifens/espacos)."""
-        clean = pin.replace("-", "").replace(" ", "").strip()
-        with self._lock:
-            for p in self.discovered_peers.values():
-                peer_pin = str(p.get("pin", "")).replace("-", "").replace(" ", "").strip()
-                if peer_pin and peer_pin == clean:
-                    return p
+        """Desativado por seguranca (CRIT-03): PINs nunca sao anunciados em broadcast LAN."""
+        _ = pin
         return None
 
     def _notify_update(self):

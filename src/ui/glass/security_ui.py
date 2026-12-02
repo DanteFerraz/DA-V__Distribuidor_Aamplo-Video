@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Dante Ferraz Oliveira Paiva (MonoTech)
+# Additional Terms (Section 7): see NOTICE and LICENSE in the repository root.
+# -*- coding: utf-8 -*-
+"""
+Componentes Visuais Anti-RAT de Soberania do Host — DA-V v5.3
+Autor: Dante Ferraz (MonoTech)
+
+Fornece:
+1. `HostApprovalDialog`: Modal obrigatorio de consentimento interativo exibindo
+   dispositivo remoto, rota/IP, codigo SAS visual (6 caracteres) e auto-recusa
+   em 30 segundos (fail-closed).
+2. `HostSessionBanner`: Banner flutuante persistente (`WindowStaysOnTopHint`),
+   impossivel de ocultar pelo cliente remoto, exibindo permissoes ativas e botoes
+   de revogacao/encerramento em 1 clique.
+3. `UriConnectConfirmDialog`: Confirmacao explicita antes de iniciar conexao
+   a partir de links `dav://` acionados por navegador ou mensageiros.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+from src.ui.qt_compat import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    Qt,
+    QTimer,
+    QVBoxLayout,
+    QWidget,
+    Signal,
+)
+
+
+class HostApprovalDialog(QDialog):
+    """Modal obrigatorio de aprovacao de conexao recebida pelo Host (fail-closed em 30s)."""
+
+    DECISION_REJECT = 0
+    DECISION_APPROVE = 1
+    DECISION_BLOCK = 2
+
+    def __init__(
+        self,
+        peer_name: str,
+        peer_endpoint: str,
+        route_mode: str,
+        sas_code: str,
+        timeout_sec: int = 30,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.decision = self.DECISION_REJECT
+        self._remaining = max(5, int(timeout_sec))
+        self.setWindowTitle("Solicitacao de Conexao — DA-V")
+        self.setModal(True)
+        self.setFixedWidth(480)
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0b161b;
+                color: #ecfdf5;
+                font-family: 'Segoe UI', Inter, sans-serif;
+            }
+            QLabel { color: #ecfdf5; }
+            QFrame#card {
+                background-color: rgba(20, 38, 46, 0.92);
+                border: 1px solid rgba(94, 234, 212, 0.35);
+                border-radius: 12px;
+            }
+            QPushButton {
+                padding: 8px 14px;
+                border-radius: 8px;
+                font-weight: 700;
+                font-size: 12px;
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #f0fdfa;
+            }
+            QPushButton:hover { background-color: rgba(255, 255, 255, 0.16); }
+            QPushButton#acceptBtn {
+                background-color: #0d9488;
+                border-color: #2dd4bf;
+                color: #ffffff;
+            }
+            QPushButton#acceptBtn:hover { background-color: #0f766e; }
+            QPushButton#blockBtn {
+                background-color: #991b1b;
+                border-color: #f87171;
+                color: #ffffff;
+            }
+            QPushButton#blockBtn:hover { background-color: #7f1d1d; }
+        """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(12)
+
+        lbl_badge = QLabel("VERIFICACAO DE SEGURANCA DO HOST")
+        lbl_badge.setStyleSheet(
+            "font-size: 10px; font-weight: 800; letter-spacing: 1px; color: #5eead4;"
+        )
+        lay.addWidget(lbl_badge)
+
+        lbl_title = QLabel("Um dispositivo remoto solicita ver sua tela")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 800;")
+        lbl_title.setWordWrap(True)
+        lay.addWidget(lbl_title)
+
+        card = QFrame()
+        card.setObjectName("card")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(14, 12, 14, 12)
+        c_lay.setSpacing(6)
+
+        c_lay.addWidget(QLabel(f"<b>Dispositivo:</b> {peer_name or 'Convidado Remoto'}"))
+        c_lay.addWidget(QLabel(f"<b>Origem:</b> {peer_endpoint} ({route_mode or 'P2P'})"))
+        lbl_sas = QLabel(f"Codigo de Verificacao (SAS):  <b>{sas_code or '---'}</b>")
+        lbl_sas.setStyleSheet(
+            "font-size: 14px; color: #99f6e4; padding-top: 6px; letter-spacing: 1px;"
+        )
+        c_lay.addWidget(lbl_sas)
+        lbl_hint = QLabel(
+            "A sessao inicia sempre em modo Somente Visualizacao. Controle remoto, "
+            "arquivos e privilégio Admin permanecem bloqueados ate liberacao manual."
+        )
+        lbl_hint.setWordWrap(True)
+        lbl_hint.setStyleSheet("font-size: 11px; color: #94a3b8; padding-top: 4px;")
+        c_lay.addWidget(lbl_hint)
+        lay.addWidget(card)
+
+        self.lbl_countdown = QLabel(
+            f"Recusa automatica por seguranca em {self._remaining}s..."
+        )
+        self.lbl_countdown.setStyleSheet("font-size: 11px; color: #fcd34d;")
+        lay.addWidget(self.lbl_countdown)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        self.btn_block = QPushButton("Recusar e Bloquear IP")
+        self.btn_block.setObjectName("blockBtn")
+        self.btn_block.clicked.connect(self._on_block)
+        btn_row.addWidget(self.btn_block)
+
+        self.btn_reject = QPushButton("Recusar")
+        self.btn_reject.clicked.connect(self._on_reject)
+        btn_row.addWidget(self.btn_reject)
+
+        self.btn_accept = QPushButton("Aceitar (Somente Video)")
+        self.btn_accept.setObjectName("acceptBtn")
+        self.btn_accept.clicked.connect(self._on_accept)
+        btn_row.addWidget(self.btn_accept, stretch=1)
+        lay.addLayout(btn_row)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start()
+
+    def _on_tick(self) -> None:
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self._timer.stop()
+            self.decision = self.DECISION_REJECT
+            self.reject()
+            return
+        self.lbl_countdown.setText(
+            f"Recusa automatica por seguranca em {self._remaining}s..."
+        )
+
+    def _on_accept(self) -> None:
+        self._timer.stop()
+        self.decision = self.DECISION_APPROVE
+        self.accept()
+
+    def _on_reject(self) -> None:
+        self._timer.stop()
+        self.decision = self.DECISION_REJECT
+        self.reject()
+
+    def _on_block(self) -> None:
+        self._timer.stop()
+        self.decision = self.DECISION_BLOCK
+        self.reject()
+
+
+class HostSessionBanner(QWidget):
+    """
+    Banner flutuante persistente de privacidade no topo da tela do Host.
+    Permanece visivel mesmo quando a janela principal do DA-V esta minimizada.
+    """
+
+    revoke_requested = Signal()
+    stop_sharing_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet("""
+            QWidget#bannerRoot {
+                background-color: rgba(11, 22, 27, 0.94);
+                border: 1px solid rgba(248, 113, 113, 0.72);
+                border-radius: 16px;
+            }
+            QLabel {
+                color: #f8fafc;
+                font-family: 'Segoe UI', Inter, sans-serif;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton {
+                font-family: 'Segoe UI', Inter, sans-serif;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 4px 10px;
+                border-radius: 10px;
+                border: 1px solid rgba(255, 255, 255, 0.25);
+                background-color: rgba(255, 255, 255, 0.10);
+                color: #ffffff;
+            }
+            QPushButton:hover { background-color: rgba(255, 255, 255, 0.20); }
+            QPushButton#panicBtn {
+                background-color: #b91c1c;
+                border-color: #fca5a5;
+            }
+            QPushButton#panicBtn:hover { background-color: #991b1b; }
+        """)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        root = QFrame(self)
+        root.setObjectName("bannerRoot")
+        lay = QHBoxLayout(root)
+        lay.setContentsMargins(14, 6, 10, 6)
+        lay.setSpacing(10)
+
+        self.lbl_dot = QLabel("AO VIVO")
+        self.lbl_dot.setStyleSheet(
+            "background-color: #dc2626; color: #ffffff; border-radius: 7px; "
+            "padding: 2px 7px; font-size: 10px; font-weight: 800;"
+        )
+        lay.addWidget(self.lbl_dot)
+
+        self.lbl_summary = QLabel("DA-V: Compartilhando Tela (Somente Video)")
+        lay.addWidget(self.lbl_summary)
+
+        self.btn_revoke = QPushButton("Revogar Controle")
+        self.btn_revoke.clicked.connect(self.revoke_requested.emit)
+        lay.addWidget(self.btn_revoke)
+
+        self.btn_stop = QPushButton("Encerrar")
+        self.btn_stop.setObjectName("panicBtn")
+        self.btn_stop.clicked.connect(self.stop_sharing_requested.emit)
+        lay.addWidget(self.btn_stop)
+
+        outer.addWidget(root)
+        self.adjustSize()
+
+    def update_session_state(
+        self,
+        peer_count: int,
+        perms: Optional[Dict[str, bool]] = None,
+        audio_enabled: bool = True,
+        peer_label: str = "",
+    ) -> None:
+        p = perms or {}
+        tags: List[str] = ["TELA"]
+        if audio_enabled:
+            tags.append("AUDIO")
+        if p.get("allow_input"):
+            tags.append("CONTROLE")
+        if p.get("allow_gamepad"):
+            tags.append("GAMEPAD")
+        if p.get("allow_clipboard"):
+            tags.append("CLIPBOARD")
+        if p.get("allow_files"):
+            tags.append("ARQUIVOS")
+        if p.get("admin_elevated"):
+            tags.append("ADMIN")
+
+        who = peer_label if peer_label else (f"{peer_count} cliente(s)" if peer_count > 0 else "Standby")
+        self.lbl_summary.setText(f"DA-V [{who}]  |  {' + '.join(tags)}")
+        any_interactive = bool(
+            p.get("allow_input")
+            or p.get("allow_gamepad")
+            or p.get("allow_clipboard")
+            or p.get("allow_files")
+            or p.get("admin_elevated")
+        )
+        self.btn_revoke.setVisible(any_interactive)
+        self.adjustSize()
+        self.reposition_top_center()
+
+    def reposition_top_center(self) -> None:
+        try:
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                x = geo.left() + (geo.width() - self.width()) // 2
+                y = geo.top() + 8
+                self.move(x, y)
+        except Exception:
+            pass
+
+
+class UriConnectConfirmDialog(QDialog):
+    """Confirmacao obrigatoria ao abrir o DA-V via link `dav://` (evita conexoes drive-by)."""
+
+    def __init__(self, target_display: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Confirmar Conexao via Link — DA-V")
+        self.setModal(True)
+        self.setFixedWidth(440)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0b161b;
+                color: #ecfdf5;
+                font-family: 'Segoe UI', Inter, sans-serif;
+            }
+            QLabel { color: #ecfdf5; }
+            QPushButton {
+                padding: 8px 16px;
+                border-radius: 8px;
+                font-weight: 700;
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #ffffff;
+            }
+            QPushButton#goBtn {
+                background-color: #0d9488;
+                border-color: #2dd4bf;
+            }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(12)
+
+        lbl_h = QLabel("Abrir sessao a partir de link externo?")
+        lbl_h.setStyleSheet("font-size: 15px; font-weight: 800;")
+        lay.addWidget(lbl_h)
+
+        lbl_d = QLabel(
+            f"Destino solicitado: <b>{target_display}</b><br><br>"
+            "Confirme apenas se voce reconhece quem enviou este convite. "
+            "Ao conectar, seu endereco de rede sera usado no pareamento P2P."
+        )
+        lbl_d.setWordWrap(True)
+        lbl_d.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        lay.addWidget(lbl_d)
+
+        row = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.clicked.connect(self.reject)
+        row.addWidget(btn_cancel)
+
+        btn_ok = QPushButton("Conectar Agora")
+        btn_ok.setObjectName("goBtn")
+        btn_ok.clicked.connect(self.accept)
+        row.addWidget(btn_ok, stretch=1)
+        lay.addLayout(row)

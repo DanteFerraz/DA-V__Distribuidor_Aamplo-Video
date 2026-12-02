@@ -383,10 +383,14 @@ class DavModernInstaller(DavGlassInstallerDialog):
                 if internal_dir.exists():
                     shutil.rmtree(internal_dir, ignore_errors=True)
 
+                base_resolved = install_dir.resolve()
                 with zipfile.ZipFile(payload_zip, "r") as zf:
                     members = zf.infolist()
                     total = max(len(members), 1)
                     for idx, m in enumerate(members, 1):
+                        dest_member = (base_resolved / m.filename).resolve()
+                        if not dest_member.is_relative_to(base_resolved):
+                            raise ValueError(f"Entrada Zip-Slip bloqueada: {m.filename}")
                         zf.extract(m, install_dir)
                         if idx % 25 == 0 or idx == total:
                             pct = 12 + int((idx / total) * 33)
@@ -404,40 +408,56 @@ class DavModernInstaller(DavGlassInstallerDialog):
                 self.step_row_bins.set_status("warn", "Pacote de aplicação não localizado junto ao instalador.")
         QApplication.processEvents()
 
-        # Etapa 2: Firewall
+        # Etapa 2: Firewall (escopado a redes Privadas e ao executavel DA-V.exe)
         if self.chk_firewall.isChecked():
             self.progress_bar.setValue(58)
-            self.lbl_status.setText("Configurando regras no Windows Defender Firewall...")
-            self.step_row_fw.set_status("running", "Aplicando regras de tráfego UDP P2P...")
+            self.lbl_status.setText("Configurando regras seguras no Windows Defender Firewall...")
+            self.step_row_fw.set_status("running", "Aplicando regras UDP privadas vinculadas ao DA-V...")
             QApplication.processEvents()
             try:
+                exe_cand = install_dir / "DA-V.exe"
+                prog_args = [f"program={exe_cand}"] if exe_cand.is_file() else []
                 subprocess.run(
-                    'netsh advfirewall firewall delete rule name="DA-V Video Streaming"',
-                    shell=True,
+                    ["netsh", "advfirewall", "firewall", "delete", "rule", "name=DA-V Video Streaming"],
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["netsh", "advfirewall", "firewall", "delete", "rule", "name=DA-V LAN Beacon"],
                     capture_output=True,
                 )
                 r_fw = subprocess.run(
-                    'netsh advfirewall firewall add rule name="DA-V Video Streaming" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=any',
-                    shell=True,
+                    [
+                        "netsh", "advfirewall", "firewall", "add", "rule",
+                        "name=DA-V Video Streaming", "dir=in", "action=allow",
+                        "protocol=UDP", "localport=9000-9020,19000-19010", "profile=private",
+                        *prog_args,
+                    ],
                     capture_output=True,
                 )
                 subprocess.run(
-                    'netsh advfirewall firewall add rule name="DA-V LAN Beacon" dir=in action=allow protocol=UDP localport=9005 profile=any',
-                    shell=True,
+                    [
+                        "netsh", "advfirewall", "firewall", "add", "rule",
+                        "name=DA-V LAN Beacon", "dir=in", "action=allow",
+                        "protocol=UDP", "localport=9005", "profile=private",
+                        "remoteip=localsubnet",
+                        *prog_args,
+                    ],
                     capture_output=True,
                 )
                 if r_fw.returncode == 0:
                     self.step_row_fw.set_status(
                         "ok",
-                        "Portas UDP 9000-9020, 19000-19010 e 9005 liberadas no Firewall.",
+                        "Regras UDP aplicadas em perfil Privado e vinculadas ao DA-V.exe.",
                     )
                 else:
                     import ctypes
 
+                    prog_clause = f' program="{exe_cand}"' if exe_cand.is_file() else ""
                     fw_cmd = (
                         'netsh advfirewall firewall delete rule name="DA-V Video Streaming" | Out-Null; '
-                        'netsh advfirewall firewall add rule name="DA-V Video Streaming" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=any | Out-Null; '
-                        'netsh advfirewall firewall add rule name="DA-V LAN Beacon" dir=in action=allow protocol=UDP localport=9005 profile=any | Out-Null'
+                        'netsh advfirewall firewall delete rule name="DA-V LAN Beacon" | Out-Null; '
+                        f'netsh advfirewall firewall add rule name="DA-V Video Streaming" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=private{prog_clause} | Out-Null; '
+                        f'netsh advfirewall firewall add rule name="DA-V LAN Beacon" dir=in action=allow protocol=UDP localport=9005 profile=private remoteip=localsubnet{prog_clause} | Out-Null'
                     )
                     ctypes.windll.shell32.ShellExecuteW(
                         None,
@@ -447,7 +467,7 @@ class DavModernInstaller(DavGlassInstallerDialog):
                         None,
                         0,
                     )
-                    self.step_row_fw.set_status("ok", "Regras UDP solicitadas via Administrador (Windows Firewall).")
+                    self.step_row_fw.set_status("ok", "Regras UDP privadas solicitadas via Administrador.")
             except Exception as e:
                 self.step_row_fw.set_status("warn", f"Aviso no Firewall: {e}")
         else:
@@ -466,7 +486,11 @@ class DavModernInstaller(DavGlassInstallerDialog):
             self.step_row_proto.set_status("running", "Associando URI dav://...")
             QApplication.processEvents()
             try:
-                cmd_str = f'"{target_exe}" {target_args} "%1"' if target_args else f'"{target_exe}" "%1"'
+                cmd_str = (
+                    f'"{target_exe}" {target_args} --uri "%1"'
+                    if target_args
+                    else f'"{target_exe}" --uri "%1"'
+                )
                 icon_reg_val = f'"{desktop_icon}",0' if (desktop_icon and desktop_icon.is_file()) else f'"{target_exe}",0'
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\dav") as k:
                     winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:DA-V Protocol")
@@ -491,7 +515,6 @@ class DavModernInstaller(DavGlassInstallerDialog):
             self.step_row_lnk.set_status("running", "Atualizando atalhos e cache de ícones...")
             QApplication.processEvents()
             try:
-                escaped_args = target_args.replace('"', '`"') if target_args else ""
                 ps_cmd = (
                     '$ws = New-Object -ComObject WScript.Shell; '
                     '$desk = $ws.SpecialFolders("Desktop"); '
@@ -501,21 +524,27 @@ class DavModernInstaller(DavGlassInstallerDialog):
                     '    $lnk = Join-Path $dir "DA-V.lnk"; '
                     '    if (Test-Path $lnk) { Remove-Item $lnk -Force -ErrorAction SilentlyContinue }; '
                     '    $s = $ws.CreateShortcut($lnk); '
-                    f'    $s.TargetPath = "{target_exe}"; '
-                    f'    $s.Arguments = "{escaped_args}"; '
-                    f'    $s.WorkingDirectory = "{work_dir}"; '
-                    f'    $s.IconLocation = "{icon_loc}"; '
+                    '    $s.TargetPath = $env:DAV_TARGET_EXE; '
+                    '    $s.Arguments = $env:DAV_TARGET_ARGS; '
+                    '    $s.WorkingDirectory = $env:DAV_WORK_DIR; '
+                    '    $s.IconLocation = $env:DAV_ICON_LOC; '
                     '    $s.Description = "DA-V - Distribuidor Amplo de Vídeo (60 FPS P2P & Área Remota)"; '
                     '    $s.Save(); '
                     '    Write-Output $lnk '
                     '  } '
                     '}'
                 )
+                ps_env = os.environ.copy()
+                ps_env["DAV_TARGET_EXE"] = str(target_exe)
+                ps_env["DAV_TARGET_ARGS"] = str(target_args or "")
+                ps_env["DAV_WORK_DIR"] = str(work_dir)
+                ps_env["DAV_ICON_LOC"] = str(icon_loc)
                 res_lnk = subprocess.run(
                     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
                     capture_output=True,
                     text=True,
                     check=True,
+                    env=ps_env,
                     creationflags=0x08000000,
                 )
                 created_shortcuts = [
