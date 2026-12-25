@@ -306,7 +306,11 @@ class DavMainWindow(QMainWindow):
         self._init_tray_icon()
 
         if self._start_in_tray:
+            app = QApplication.instance()
+            if app is not None:
+                app.setQuitOnLastWindowClosed(False)
             QTimer.singleShot(250, self._start_unattended_standby_sender)
+            QTimer.singleShot(2500, self._ensure_tray_icon)
 
         self.updater_service = None
         try:
@@ -757,8 +761,21 @@ class DavMainWindow(QMainWindow):
     # ------------------------------------------------------------------------
     # BANDEJA DO SISTEMA (TRAY / KDE SNI), REGISTRO E ACESSO NAO SUPERVISIONADO
     # ------------------------------------------------------------------------
+    def _ensure_tray_icon(self) -> bool:
+        if self._tray_icon is not None:
+            try:
+                if not self._tray_icon.isVisible():
+                    self._tray_icon.show()
+            except Exception:
+                pass
+            return True
+        self._init_tray_icon()
+        return self._tray_icon is not None
+
     def _init_tray_icon(self):
         if os.environ.get("DAV_HEADLESS_SYNTHETIC") == "1":
+            return
+        if self._tray_icon is not None:
             return
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
@@ -792,6 +809,10 @@ class DavMainWindow(QMainWindow):
             self._tray_icon = tray
             self._tray_menu = menu
             self._tray_action_standby = act_standby
+            if bool(self.unattended_store.get_public_status().get("background_tray", False)):
+                app = QApplication.instance()
+                if app is not None:
+                    app.setQuitOnLastWindowClosed(False)
             self._update_tray_visuals()
         except Exception as exc:
             self._append_log("DEBUG", f"[Tray] Bandeja do sistema nao iniciada: {exc}")
@@ -844,12 +865,12 @@ class DavMainWindow(QMainWindow):
     def _should_minimize_to_tray_on_close(self) -> bool:
         if self._force_quit:
             return False
-        if self._tray_icon is None or not QSystemTrayIcon.isSystemTrayAvailable():
+        if not self._ensure_tray_icon() or not QSystemTrayIcon.isSystemTrayAvailable():
             return False
         status = self.unattended_store.get_public_status()
-        if not bool(status.get("background_tray", False)):
-            return False
-        return bool((status.get("enabled") and status.get("has_password")) or self._unattended_session_active)
+        if bool(status.get("background_tray", False)):
+            return True
+        return bool(self._unattended_session_active)
 
     def _refresh_unattended_ui(self):
         status = self.unattended_store.get_public_status()
@@ -872,6 +893,11 @@ class DavMainWindow(QMainWindow):
 
     def _on_tray_mode_toggled(self, enabled: bool):
         self.unattended_store.set_tray_preferences(background_tray=enabled)
+        if enabled:
+            self._ensure_tray_icon()
+        app = QApplication.instance()
+        if app is not None and self._tray_icon is not None:
+            app.setQuitOnLastWindowClosed(not bool(enabled))
         self._refresh_unattended_ui()
         self._append_log(
             "INFO",
@@ -901,6 +927,9 @@ class DavMainWindow(QMainWindow):
             self._append_log("WARN", "[Autostart] Nao foi possivel atualizar a inicializacao automatica.")
 
     def _open_unattended_config_dialog(self):
+        app = QApplication.instance()
+        if app is not None and (not self.isVisible()) and self._ensure_tray_icon():
+            app.setQuitOnLastWindowClosed(False)
         status = self.unattended_store.get_public_status()
         snap = self.function_registry.get_snapshot(active_perms=self.engine.get_remote_permissions())
         dlg = UnattendedConfigDialog(status=status, readiness=snap.get("platform"), parent=self)
@@ -937,7 +966,8 @@ class DavMainWindow(QMainWindow):
             else:
                 self.unattended_store.update_permissions(perms)
                 self.unattended_store.set_tray_preferences(background_tray=bg_tray, autostart_tray=auto_tray)
-                self.unattended_store.set_enabled(enabled)
+                if enabled or self.unattended_store.get_public_status().get("has_password"):
+                    self.unattended_store.set_enabled(enabled)
 
             if enabled and auto_tray:
                 ok_as = bool(set_autostart_enabled(True, proj_root=_PROJECT_ROOT))
@@ -946,18 +976,43 @@ class DavMainWindow(QMainWindow):
             else:
                 set_autostart_enabled(False, proj_root=_PROJECT_ROOT)
 
+            if bg_tray:
+                self._ensure_tray_icon()
+            if app is not None and self._tray_icon is not None:
+                app.setQuitOnLastWindowClosed(not bg_tray)
+
             self._refresh_unattended_ui()
             self.view_troubleshoot.refresh_audit_log()
             new_st = self.unattended_store.get_public_status()
             self._append_log(
                 "SUCCESS",
                 f"[Acesso Nao Supervisionado] Configuracao salva para ID Fixo {new_st.get('host_id')} "
-                f"({'Ativo' if new_st.get('enabled') else 'Pausado'}).",
+                f"({'Ativo' if new_st.get('enabled') else 'Pausado'} | Bandeja: {'Sim' if bg_tray else 'Nao'}).",
             )
             if enabled and not self.is_sending and not self.is_receiving and bg_tray:
                 self._start_unattended_standby_sender()
+            elif self._tray_icon is not None and bg_tray:
+                try:
+                    self._tray_icon.showMessage(
+                        "Acesso Nao Supervisionado Salvo",
+                        f"ID Fixo {new_st.get('host_id')} configurado. Fechar a janela mantera o DA-V na bandeja.",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        2500,
+                    )
+                except Exception:
+                    pass
         except Exception as exc:
-            self._append_log("ERROR", f"[Acesso Nao Supervisionado] Erro ao salvar: {exc}")
+            err_msg = str(exc)
+            self._append_log("ERROR", f"[Acesso Nao Supervisionado] Erro ao salvar: {err_msg}")
+            if os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1":
+                try:
+                    QMessageBox.critical(
+                        self,
+                        "Erro ao Salvar — Acesso Nao Supervisionado",
+                        f"Nao foi possivel salvar a configuracao:\n\n{err_msg}",
+                    )
+                except Exception:
+                    pass
 
     def _toggle_tray_standby(self):
         if self.is_sending:
@@ -982,7 +1037,8 @@ class DavMainWindow(QMainWindow):
                 return True
             self._toggle_sender()
         ok = self._launch_sender_session(unattended_secret=secret)
-        if ok and not self.isVisible() and self._tray_icon is not None:
+        if ok and not self.isVisible():
+            self._ensure_tray_icon()
             app = QApplication.instance()
             if app is not None:
                 app.setQuitOnLastWindowClosed(False)
@@ -2414,10 +2470,15 @@ class DavMainWindow(QMainWindow):
             self._update_tray_visuals()
             try:
                 if self._tray_icon is not None:
-                    host_id = self.unattended_store.get_public_status().get("host_id", "")
+                    status_tray = self.unattended_store.get_public_status()
+                    host_id = status_tray.get("host_id", "")
+                    if status_tray.get("enabled") and status_tray.get("has_password"):
+                        tray_msg = f"Standby 0% GPU ativo para ID Fixo {host_id}. Use o icone da bandeja para abrir ou sair."
+                    else:
+                        tray_msg = "DA-V minimizado na bandeja. Configure uma senha em Acesso Nao Supervisionado quando quiser aceitar conexoes."
                     self._tray_icon.showMessage(
                         "DA-V em Segundo Plano",
-                        f"Standby 0% GPU ativo para ID Fixo {host_id}. Use o icone da bandeja para abrir ou sair.",
+                        tray_msg,
                         QSystemTrayIcon.MessageIcon.Information,
                         3000,
                     )

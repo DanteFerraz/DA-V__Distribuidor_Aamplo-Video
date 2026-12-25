@@ -28,7 +28,7 @@ Esta sessão consolidou o suporte nativo do **DA-V v5.4.0** para distribuições
 | Arquivo | Ação | Camada / Bloco C4 | Descrição objetiva da alteração |
 | :--- | :--- | :--- | :--- |
 | `src/dav/kernel/linux_platform.py` | Criado | Kernel / Plataforma | Detecção de distro/compositor KDE Plasma 6, diagnóstico `/dev/uinput`, multi-firewall e CLI `--apply-host-setup`. |
-| `src/dav/modules/remote_desktop/unattended_store.py` | Criado | Remote Desktop / Segurança | Cofre local para ID fixo, derivação Scrypt, `owner_proof` HMAC-SHA256 e selagem DPAPI/AEAD. |
+| `src/dav/modules/remote_desktop/unattended_store.py` | Criado | Remote Desktop / Segurança | Cofre local para ID fixo, derivação Scrypt (`MIN_UNATTENDED_PASSWORD_LEN = 8`), `owner_proof` HMAC-SHA256, selagem DPAPI/AEAD e `sanitize_unattended_permissions()` compatível com dict e `WorkspacePermissions`. |
 | `src/dav/modules/remote_desktop/autostart.py` | Criado | Remote Desktop / Sistema | Registro `--tray` no Registro do Windows e entrada XDG `dav-tray.desktop` com `X-KDE-autostart-after=panel`. |
 | `src/dav/modules/remote_desktop/function_registry.py` | Criado | Remote Desktop / Diagnóstico | Catálogo de funções ativas, leitura do `ModuleRegistry` e diagnóstico `collect_platform_readiness()`. |
 | `src/dav/modules/capture/wayland_portal.py` | Modificado | Capture / Linux | `persist_mode=2`, salvamento atômico `0600` de `restore_token` e pré-autorização 1x para Wayland. |
@@ -41,10 +41,10 @@ Esta sessão consolidou o suporte nativo do **DA-V v5.4.0** para distribuições
 | `src/dav/modules/transport_p2p/data_plane.py` | Modificado | Transport P2P / Data Plane | Sonda UDP `MAGIC_SALT_REQ`/`MAGIC_SALT_RSP` (`query_direct_endpoint_mode()`) para conexões LAN/IPv6 diretas. |
 | `src/dav/modules/remote_desktop/security_gate.py` | Modificado | Remote Desktop / Segurança | Leitor `SecurityAuditLog.read_recent()` e permissão de controle `WsMsgType.PEER_BYE`. |
 | `src/ui/qt_compat.py` | Modificado | UI / Compatibilidade | Exportação de `QAction`, `QMenu`, `QStyle` e `QSystemTrayIcon` em PySide6 e PyQt6. |
-| `src/ui/glass/security_ui.py` | Modificado | UI / Glass Segurança | Diálogos modais `UnattendedConfigDialog` e `UnattendedPasswordPromptDialog` sem emojis. |
+| `src/ui/glass/security_ui.py` | Modificado | UI / Glass Segurança | Diálogos modais `UnattendedConfigDialog` (área rolável, `MIN_UNATTENDED_PASSWORD_LEN`, Enter padrão) e `UnattendedPasswordPromptDialog` sem emojis. |
 | `src/ui/glass/sheets.py` | Modificado | UI / Configurações | Grupo de acesso não supervisionado, bandeja e autostart em `SettingsSheet`. |
 | `src/ui/views/troubleshoot_view.py` | Modificado | UI / Registros | Subvisões *Log de Sessão*, *Auditoria (JSONL)* e *Registro de Funções* com parsing de `ts_utc` e `details`. |
-| `src/ui/main_window.py` | Modificado | UI / Shell Principal | Ícone de bandeja, `closeEvent` reversível para *standby*, ciclo do transmissor não supervisionado e prompt de senha no receptor. |
+| `src/ui/main_window.py` | Modificado | UI / Shell Principal | Ícone de bandeja com retentativa (`_ensure_tray_icon`), `closeEvent` reversível para *standby*, alerta explícito em erro de escrita e prompt de senha no receptor. |
 | `scripts/gui_app.py` | Modificado | CLI / Entrypoint | Flag `--tray` condicionada à existência de credencial configurada (fail-closed) e `--apply-linux-setup`. |
 | `scripts/dav_installer_win.py` | Modificado | Instalador / Windows | Verificação SHA-256 e instalação silenciosa do `ViGEmBusSetup_x64.msi` no fluxo UAC único via `-EncodedCommand`. |
 | `packaging/arch/PKGBUILD` | Criado | Empacotamento / Arch | Receita nativa Arch Linux com `dav.install`, módulo `uinput`, regra `udev` e atalho desktop. |

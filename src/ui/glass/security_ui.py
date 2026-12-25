@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
+from src.dav.modules.remote_desktop.unattended_store import MIN_UNATTENDED_PASSWORD_LEN
 from src.ui.qt_compat import (
     QApplication,
     QCheckBox,
@@ -30,6 +31,7 @@ from src.ui.qt_compat import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     Qt,
     QTimer,
     QVBoxLayout,
@@ -393,6 +395,12 @@ class UnattendedConfigDialog(QDialog):
         self.setWindowTitle("Acesso Nao Supervisionado — DA-V")
         self.setModal(True)
         self.setMinimumWidth(480)
+        try:
+            screen = QApplication.primaryScreen()
+            avail_h = screen.availableGeometry().height() if screen is not None else 760
+            self.resize(520, min(680, max(480, int(avail_h * 0.86))))
+        except Exception:
+            self.resize(520, 620)
         self.setStyleSheet("""
             QDialog {
                 background-color: #0b161b;
@@ -400,6 +408,8 @@ class UnattendedConfigDialog(QDialog):
                 font-family: 'Segoe UI', Inter, sans-serif;
             }
             QLabel { color: #ecfdf5; }
+            QScrollArea { background: transparent; border: none; }
+            QWidget#scrollBody { background: transparent; }
             QLineEdit {
                 padding: 8px 10px;
                 border-radius: 8px;
@@ -428,13 +438,13 @@ class UnattendedConfigDialog(QDialog):
             }
         """)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(10)
+        outer_lay = QVBoxLayout(self)
+        outer_lay.setContentsMargins(18, 16, 18, 16)
+        outer_lay.setSpacing(10)
 
         lbl_title = QLabel("Configuracao de Acesso Nao Supervisionado")
         lbl_title.setStyleSheet("font-size: 16px; font-weight: 800; color: #ffffff;")
-        lay.addWidget(lbl_title)
+        outer_lay.addWidget(lbl_title)
 
         host_id = str(status.get("host_id") or "")
         seal_backend = str(status.get("seal_backend") or "")
@@ -444,20 +454,29 @@ class UnattendedConfigDialog(QDialog):
         )
         lbl_id.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lbl_id.setStyleSheet("font-size: 12px; color: #cbd5e1;")
-        lay.addWidget(lbl_id)
+        outer_lay.addWidget(lbl_id)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_body = QWidget(scroll)
+        scroll_body.setObjectName("scrollBody")
+        lay = QVBoxLayout(scroll_body)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(10)
 
         self.chk_enabled = QCheckBox("Ativar acesso remoto com ID fixo e senha do host")
         self.chk_enabled.setChecked(bool(status.get("enabled", True)) or not self._has_password)
         lay.addWidget(self.chk_enabled)
 
-        pwd_box = QFrame(self)
+        pwd_box = QFrame(scroll_body)
         pwd_box.setObjectName("panelBox")
         pwd_lay = QVBoxLayout(pwd_box)
         pwd_lay.setContentsMargins(12, 10, 12, 10)
         pwd_lay.setSpacing(8)
 
         lbl_pwd = QLabel(
-            "Senha de acesso do host (KDF Scrypt + PAKE — minimo 8 caracteres):"
+            f"Senha de acesso do host (KDF Scrypt + PAKE — minimo {MIN_UNATTENDED_PASSWORD_LEN} caracteres):"
             if not self._has_password
             else "Alterar senha de acesso (deixe em branco para manter a senha atual):"
         )
@@ -470,7 +489,7 @@ class UnattendedConfigDialog(QDialog):
         self.txt_password.setPlaceholderText(
             "Deixe vazio para manter a senha configurada"
             if self._has_password
-            else "Digite uma senha forte (minimo 8 caracteres)"
+            else f"Digite uma senha forte (minimo {MIN_UNATTENDED_PASSWORD_LEN} caracteres)"
         )
         pwd_lay.addWidget(self.txt_password)
 
@@ -484,7 +503,7 @@ class UnattendedConfigDialog(QDialog):
         pwd_lay.addWidget(self.chk_show_pwd)
         lay.addWidget(pwd_box)
 
-        perms_box = QFrame(self)
+        perms_box = QFrame(scroll_body)
         perms_box.setObjectName("panelBox")
         perms_lay = QVBoxLayout(perms_box)
         perms_lay.setContentsMargins(12, 10, 12, 10)
@@ -497,15 +516,15 @@ class UnattendedConfigDialog(QDialog):
 
         perms = dict(status.get("permissions") or {})
         self.chk_input = QCheckBox("Permitir mouse e teclado")
-        self.chk_input.setChecked(bool(perms.get("allow_input", True)))
+        self.chk_input.setChecked(True if not self._has_password else bool(perms.get("allow_input", False)))
         perms_lay.addWidget(self.chk_input)
 
         self.chk_gamepad = QCheckBox("Permitir controles / gamepads virtuais")
-        self.chk_gamepad.setChecked(bool(perms.get("allow_gamepad", True)))
+        self.chk_gamepad.setChecked(True if not self._has_password else bool(perms.get("allow_gamepad", False)))
         perms_lay.addWidget(self.chk_gamepad)
 
         self.chk_clipboard = QCheckBox("Permitir area de transferencia")
-        self.chk_clipboard.setChecked(bool(perms.get("allow_clipboard", True)))
+        self.chk_clipboard.setChecked(True if not self._has_password else bool(perms.get("allow_clipboard", False)))
         perms_lay.addWidget(self.chk_clipboard)
 
         self.chk_files = QCheckBox("Permitir transferencia de arquivos")
@@ -520,14 +539,14 @@ class UnattendedConfigDialog(QDialog):
         perms_lay.addWidget(lbl_lock)
         lay.addWidget(perms_box)
 
-        tray_box = QFrame(self)
+        tray_box = QFrame(scroll_body)
         tray_box.setObjectName("panelBox")
         tray_lay = QVBoxLayout(tray_box)
         tray_lay.setContentsMargins(12, 10, 12, 10)
         tray_lay.setSpacing(6)
 
         self.chk_tray = QCheckBox("Manter DA-V na bandeja do sistema ao fechar janela (Standby 0% GPU)")
-        self.chk_tray.setChecked(bool(status.get("background_tray", True)))
+        self.chk_tray.setChecked(True if not self._has_password else bool(status.get("background_tray", False)))
         tray_lay.addWidget(self.chk_tray)
 
         self.chk_autostart = QCheckBox("Iniciar automaticamente na bandeja junto com o sistema (--tray)")
@@ -540,6 +559,8 @@ class UnattendedConfigDialog(QDialog):
         tray_lay.addWidget(self.lbl_platform)
 
         self.btn_wayland_preauth = QPushButton("Pre-autorizar Captura Wayland (1x)")
+        self.btn_wayland_preauth.setAutoDefault(False)
+        self.btn_wayland_preauth.setDefault(False)
         self.btn_wayland_preauth.clicked.connect(self.wayland_preauth_requested.emit)
         session_type = str(self._readiness.get("session_type", "")).lower()
         import sys as _sys
@@ -547,23 +568,31 @@ class UnattendedConfigDialog(QDialog):
         self.btn_wayland_preauth.setVisible(show_wayland_btn)
         tray_lay.addWidget(self.btn_wayland_preauth)
         lay.addWidget(tray_box)
+        lay.addStretch(1)
+
+        scroll.setWidget(scroll_body)
+        outer_lay.addWidget(scroll, stretch=1)
 
         self.lbl_error = QLabel("")
         self.lbl_error.setWordWrap(True)
         self.lbl_error.setStyleSheet("font-size: 12px; font-weight: 700; color: #fca5a5;")
         self.lbl_error.setVisible(False)
-        lay.addWidget(self.lbl_error)
+        outer_lay.addWidget(self.lbl_error)
 
         row = QHBoxLayout()
         btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.setDefault(False)
         btn_cancel.clicked.connect(self.reject)
         row.addWidget(btn_cancel)
 
         btn_save = QPushButton("Salvar Configuracao")
         btn_save.setObjectName("saveBtn")
+        btn_save.setAutoDefault(True)
+        btn_save.setDefault(True)
         btn_save.clicked.connect(self.accept)
         row.addWidget(btn_save, stretch=1)
-        lay.addLayout(row)
+        outer_lay.addLayout(row)
 
     def _toggle_pwd_echo(self, show: bool) -> None:
         mode = QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
@@ -594,20 +623,23 @@ class UnattendedConfigDialog(QDialog):
     def accept(self) -> None:
         pwd = self.txt_password.text()
         confirm = self.txt_confirm.text()
-        if self.chk_enabled.isChecked() or pwd or confirm:
-            if not self._has_password and not pwd:
-                self.lbl_error.setText("Defina uma senha com no minimo 8 caracteres para ativar o modo.")
+        if self.chk_enabled.isChecked() and not self._has_password and not pwd:
+            self.lbl_error.setText(
+                f"Defina uma senha com no minimo {MIN_UNATTENDED_PASSWORD_LEN} caracteres para ativar o modo."
+            )
+            self.lbl_error.setVisible(True)
+            return
+        if pwd or confirm:
+            if len(pwd) < MIN_UNATTENDED_PASSWORD_LEN:
+                self.lbl_error.setText(
+                    f"A senha precisa ter no minimo {MIN_UNATTENDED_PASSWORD_LEN} caracteres."
+                )
                 self.lbl_error.setVisible(True)
                 return
-            if pwd:
-                if len(pwd) < 8:
-                    self.lbl_error.setText("A senha precisa ter no minimo 8 caracteres.")
-                    self.lbl_error.setVisible(True)
-                    return
-                if pwd != confirm:
-                    self.lbl_error.setText("A confirmacao nao confere com a senha informada.")
-                    self.lbl_error.setVisible(True)
-                    return
+            if pwd != confirm:
+                self.lbl_error.setText("A confirmacao nao confere com a senha informada.")
+                self.lbl_error.setVisible(True)
+                return
         self.lbl_error.setVisible(False)
         super().accept()
 

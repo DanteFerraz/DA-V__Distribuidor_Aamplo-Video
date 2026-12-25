@@ -8,7 +8,7 @@ Autor: Dante Ferraz (MonoTech)
 
 Responsabilidades:
 - Gerar e persistir o ID Fixo do Host (9 digitos: XXX-XXX-XXX);
-- Derivar chave PAKE de 256 bits via Scrypt (RFC 7914) a partir da senha (>= 10 chars) + auth_salt;
+- Derivar chave PAKE de 256 bits via Scrypt (RFC 7914) a partir da senha (>= 8 chars) + auth_salt;
 - Selar o material PAKE em repouso:
   - Windows 10/11: DPAPI (`CryptProtectData` / `CryptUnprotectData` via `crypt32.dll`) + ACL privada;
   - Linux (Arch / KDE / Ubuntu / Fedora): Envelope AEAD `ChaCha20-Poly1305` vinculado a `/etc/machine-id`,
@@ -42,7 +42,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from src.dav.modules.remote_desktop.security_gate import SecurityAuditLog, WorkspacePermissions
 
-MIN_UNATTENDED_PASSWORD_LEN = 10
+MIN_UNATTENDED_PASSWORD_LEN = 8
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -94,9 +94,14 @@ def _compute_local_verifier(pake_key: bytes) -> str:
     return hashlib.sha256(b"DAV-LOCAL-VERIFY-V1|" + pake_key).hexdigest()
 
 
-def sanitize_unattended_permissions(perms: Optional[Dict[str, Any]] = None) -> WorkspacePermissions:
+def sanitize_unattended_permissions(perms: Optional[Any] = None) -> WorkspacePermissions:
     """Aplica invariante estrita de seguranca: shell remoto e admin elevado ficam sempre False."""
-    src = perms or {}
+    if isinstance(perms, WorkspacePermissions):
+        src: Dict[str, Any] = perms.to_dict()
+    elif isinstance(perms, dict):
+        src = perms
+    else:
+        src = {}
     return WorkspacePermissions(
         allow_input=bool(src.get("allow_input", False)),
         allow_gamepad=bool(src.get("allow_gamepad", False)),

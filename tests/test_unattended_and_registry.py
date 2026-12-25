@@ -92,9 +92,13 @@ def test_unattended_store_scrypt_seal_permissions_and_rotation(tmp_path: Path):
     assert st0["has_password"] is False
     assert store.load_unattended_secret() is None
 
-    # Senha fraca rejeitada
+    # Senha fraca rejeitada (< 8 chars) e senha de 8 chars aceita
     with pytest.raises(ValueError):
-        store.configure_password("curta")
+        store.configure_password("sete123")
+
+    st8 = store.configure_password("Oito1234", enable=True, background_tray=True)
+    assert st8["enabled"] is True and st8["has_password"] is True
+    assert store.verify_local_password("Oito1234") is True
 
     # Mesmo solicitando allow_shell=True, politica nao supervisionada força allow_shell=False
     st1 = store.configure_password(
@@ -635,9 +639,53 @@ def test_unattended_dialogs_troubleshoot_and_tray_window_headless(tmp_path: Path
     view = TroubleshootView()
     sheet = SettingsSheet("127.0.0.1", 9000, 9000, "123456", "Test", "5.4.0")
     win = DavMainWindow()
+    dlg_first = UnattendedConfigDialog(
+        status=UnattendedConfigStore(base_dir=tmp_path / "ui_persist_vault").get_public_status(),
+        readiness=snap["platform"],
+    )
+    dlg_reopen = None
     try:
         vals = dlg.get_values()
         assert vals["permissions"]["allow_shell"] is False
+
+        # Verifica envio com Enter / validacao minima de 8 caracteres e persistencia real ao reabrir
+        dlg_first.txt_password.setText("1234567")
+        dlg_first.txt_confirm.setText("1234567")
+        dlg_first.accept()
+        assert not dlg_first.lbl_error.isHidden()
+        assert "no minimo 8" in dlg_first.lbl_error.text()
+
+        dlg_first.txt_password.setText("Senha8Ch")
+        dlg_first.txt_confirm.setText("Senha8Ch")
+        dlg_first.chk_tray.setChecked(True)
+        dlg_first.chk_files.setChecked(True)
+        dlg_first.accept()
+        assert dlg_first.result() == dlg_first.DialogCode.Accepted
+        vals_first = dlg_first.get_values()
+
+        persist_store = UnattendedConfigStore(base_dir=tmp_path / "ui_persist_vault")
+        persist_store.configure_password(
+            new_password=str(vals_first["password"]),
+            allowed_functions=dict(vals_first["permissions"]),
+            enable=bool(vals_first["enabled"]),
+            background_tray=bool(vals_first["background_tray"]),
+            autostart_tray=bool(vals_first["autostart_tray"]),
+        )
+        reloaded_store = UnattendedConfigStore(base_dir=tmp_path / "ui_persist_vault")
+        reloaded_st = reloaded_store.get_public_status()
+        assert reloaded_st["enabled"] is True
+        assert reloaded_st["has_password"] is True
+        assert reloaded_st["background_tray"] is True
+        assert reloaded_st["permissions"]["allow_files"] is True
+        assert reloaded_store.load_unattended_secret() is not None
+
+        dlg_reopen = UnattendedConfigDialog(status=reloaded_st, readiness=snap["platform"])
+        assert dlg_reopen.chk_enabled.isChecked() is True
+        assert dlg_reopen.chk_tray.isChecked() is True
+        assert dlg_reopen.chk_files.isChecked() is True
+        dlg_reopen.chk_files.setChecked(False)
+        dlg_reopen.accept()
+        assert dlg_reopen.result() == dlg_reopen.DialogCode.Accepted
 
         pwd_dlg.txt_password.setText("Segredo123")
         assert pwd_dlg.get_password() == "Segredo123"
@@ -650,12 +698,33 @@ def test_unattended_dialogs_troubleshoot_and_tray_window_headless(tmp_path: Path
         sheet.update_unattended_status(st, readiness=snap["platform"])
         assert st["host_id"] in sheet.lbl_unattended_host_id.text()
 
-        win.unattended_store = store
+        # Simula fluxo de dialogo + fechamento para bandeja sem sair da aplicacao
+        from src.ui.qt_compat import QSystemTrayIcon
+
+        win.unattended_store = UnattendedConfigStore(base_dir=tmp_path / "win_tray_vault")
+        monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
+        tray_dummy = type("_DummyTray", (), {"isVisible": lambda self: True, "show": lambda self: None, "setToolTip": lambda self, t: None, "showMessage": lambda *a, **kw: None})()
+        win._tray_icon = tray_dummy
+        win.unattended_store.configure_password("Senha8Ch", enable=True, background_tray=True)
+        win._force_quit = False
+        assert win._should_minimize_to_tray_on_close() is True
+
+        from PySide6.QtGui import QCloseEvent
+        ev = QCloseEvent()
+        win.show()
+        win.closeEvent(ev)
+        assert ev.isAccepted() is False
+        assert win.isVisible() is False
+
         win._force_quit = True
-        win.close()
+        ev2 = QCloseEvent()
+        win.closeEvent(ev2)
+        assert ev2.isAccepted() is True
         app.processEvents()
     finally:
-        for w in (dlg, pwd_dlg, view, sheet, win):
-            w.close()
-            w.deleteLater()
+        win._tray_icon = None
+        for w in (dlg, dlg_first, dlg_reopen, pwd_dlg, view, sheet, win):
+            if w is not None:
+                w.close()
+                w.deleteLater()
         app.processEvents()
