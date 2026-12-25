@@ -1,0 +1,130 @@
+# Maintainer: Dante Ferraz <dante@monotech.dev>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+pkgname=dav-video-hub
+pkgver=5.4.0
+pkgrel=1
+pkgdesc="DA-V (Distribuidor Amplo de Video) - Ultra-Low Latency P2P Screen Sharing & Remote Desktop"
+arch=('x86_64')
+url="https://github.com/DanteFerraz/DA-V__Distribuidor_Aamplo-Video"
+license=('AGPL-3.0-or-later')
+depends=(
+    'python'
+    'python-pyside6'
+    'python-numpy'
+    'python-cryptography'
+    'python-websockets'
+    'python-psutil'
+    'python-mss'
+    'python-gobject'
+    'gst-plugin-pipewire'
+    'gstreamer'
+    'gst-plugins-base'
+    'pipewire'
+    'wireplumber'
+    'pipewire-pulse'
+    'ffmpeg'
+    'libx11'
+    'libxext'
+    'libxfixes'
+    'libxrandr'
+    'libxtst'
+    'xcb-util-cursor'
+    'libxkbcommon-x11'
+    'qt6-wayland'
+    'sdl2-compat'
+    'polkit'
+    'desktop-file-utils'
+    'hicolor-icon-theme'
+    'gtk-update-icon-cache'
+)
+optdepends=(
+    'python-av: PyAV FFmpeg bindings (fallback via venv/pip if not from AUR)'
+    'nvidia-utils: NVIDIA NVENC hardware encoding runtime'
+    'xdg-desktop-portal-kde: KDE Plasma 6 Wayland ScreenCast & RemoteDesktop persistence'
+    'xdg-desktop-portal-gnome: GNOME Wayland ScreenCast & RemoteDesktop'
+    'xdg-desktop-portal-hyprland: Hyprland Wayland ScreenCast'
+    'xdg-desktop-portal-wlr: Sway/wlroots ScreenCast'
+    'firewalld: Managed UDP 9000-9020/9005 rules'
+    'ufw: Uncomplicated Firewall UDP rules'
+)
+makedepends=('cmake' 'ninja' 'gcc' 'python-pip')
+install='dav.install'
+
+pkgver() {
+    local root="${startdir}/../.."
+    if [ -f "${root}/VERSION" ]; then
+        tr -d '[:space:]' < "${root}/VERSION"
+    else
+        echo "5.3.0"
+    fi
+}
+
+_resolve_src_root() {
+    if [ -f "${startdir}/../../CMakeLists.txt" ] && [ -f "${startdir}/../../scripts/gui_app.py" ]; then
+        (cd "${startdir}/../.." && pwd)
+    else
+        echo "${srcdir}"
+    fi
+}
+
+build() {
+    local src_root
+    src_root="$(_resolve_src_root)"
+
+    cmake -S "${src_root}" -B "${srcdir}/build-cmake" \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release
+    cmake --build "${srcdir}/build-cmake" --config Release -j "$(nproc)"
+}
+
+package() {
+    local src_root
+    src_root="$(_resolve_src_root)"
+
+    install -dm755 "${pkgdir}/opt/dav/build"
+    cp -a "${src_root}/src" "${src_root}/scripts" "${src_root}/include" \
+          "${src_root}/cmake" "${src_root}/installer" "${src_root}/third_party" \
+          "${pkgdir}/opt/dav/"
+    install -Dm644 "${src_root}/VERSION" "${pkgdir}/opt/dav/VERSION"
+    install -Dm644 "${src_root}/requirements.txt" "${pkgdir}/opt/dav/requirements.txt"
+    install -Dm644 "${src_root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "${src_root}/NOTICE" "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"
+    cp -a "${src_root}/LICENSE" "${src_root}/NOTICE" "${src_root}/TRADEMARK.md" \
+          "${src_root}/THIRD_PARTY_LICENSES.md" "${pkgdir}/opt/dav/"
+
+    install -Dm755 "${srcdir}/build-cmake/libdav_core.so" "${pkgdir}/opt/dav/build/libdav_core.so"
+    install -Dm755 "${srcdir}/build-cmake/dav_daemon" "${pkgdir}/opt/dav/build/dav_daemon"
+
+    # Ambiente virtual com --system-site-packages aproveitando pacotes pacman do Arch (PEP 668)
+    python -m venv --system-site-packages "${pkgdir}/opt/dav/.venv"
+    if ! python -c "import av, sdl2" >/dev/null 2>&1; then
+        "${pkgdir}/opt/dav/.venv/bin/python" -m pip install --no-deps --disable-pip-version-check av PySDL2 || true
+    fi
+
+    # Regra persistente 1x de /dev/uinput + modules-load.d
+    install -dm755 "${pkgdir}/usr/lib/modules-load.d" "${pkgdir}/usr/lib/udev/rules.d"
+    printf "uinput\n" > "${pkgdir}/usr/lib/modules-load.d/dav-uinput.conf"
+    printf 'KERNEL=="uinput", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"\n' \
+        > "${pkgdir}/usr/lib/udev/rules.d/99-dav-uinput.rules"
+
+    install -dm755 "${pkgdir}/usr/bin"
+    cat << 'EOF' > "${pkgdir}/usr/bin/dav"
+#!/usr/bin/env bash
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+    if [ -n "${DISPLAY:-}" ]; then
+        export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb;wayland}"
+    else
+        export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+    fi
+else
+    export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+fi
+exec /opt/dav/.venv/bin/python /opt/dav/scripts/gui_app.py "$@"
+EOF
+    chmod 755 "${pkgdir}/usr/bin/dav"
+
+    install -Dm644 "${src_root}/installer/linux/dav.desktop" "${pkgdir}/usr/share/applications/dav.desktop"
+    if [ -f "${src_root}/installer/dav_icon.png" ]; then
+        install -Dm644 "${src_root}/installer/dav_icon.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/dav.png"
+    fi
+}

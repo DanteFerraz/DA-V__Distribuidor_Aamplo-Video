@@ -4,6 +4,20 @@ Todas as mudanças arquiteturais, melhorias de protocolo e marcos de governança
 
 ---
 
+## [5.4.0] — 2026-12-25
+
+### Acesso não supervisionado por senha do host, segundo plano na bandeja e Registro de Funções (`remote_desktop`, `stream_engine`, `transport_p2p`, `ui`)
+- **Cofre local e derivação zero-knowledge (`unattended_store.py`):** Novo identificador fixo de 9 dígitos por máquina (`host_id`), proteção da credencial por DPAPI (`CryptProtectData` + `CRYPTPROTECT_UI_FORBIDDEN`) no Windows e AEAD `ChaCha20Poly1305` vinculado ao `/etc/machine-id` (`0600`) no Linux, com derivação `Scrypt` (`n=16384, r=8, p=1`) de senha -> chave PAKE e `owner_proof` HMAC-SHA256 contra sequestro de ID no Rendezvous.
+- **Standby com carga zero de captura e até 4 usuários simultâneos (`subprocess_sender.py`, `receiver_worker.py`, `dav_rendezvous.py` v3.4.0):** Adiado o início do capturador WGC / PipeWire / MSS e áudio WASAPI / PipeWire até a confirmação do primeiro cliente autenticado por PAKE (`0% GPU` em standby), adicionado encerramento limpo via `WsMsgType.PEER_BYE = 0x7E`, promoção automática de peer secundário, bloqueio rígido de `allow_shell` e elevação UAC/Polkit dinâmica em sessões não supervisionadas, heartbeat automático (`UNATTENDED_TTL_SEC = 900`) e sonda direta `MAGIC_SALT_REQ`/`RSP` para links LAN/IPv6.
+- **Bandeja do sistema e inicialização automática multi-SO (`main_window.py`, `autostart.py`, `gui_app.py`):** Ícone na bandeja via `QSystemTrayIcon` + KDE SNI, flag `--tray` sujeita à existência de credencial configurada (mantendo `--auto-send` bloqueado em binários empacotados), registro no Windows (`HKCU\...\Run\DA-V`) e XDG (`~/.config/autostart/dav-tray.desktop` com `X-KDE-autostart-after=panel`).
+- **Registro de Funções e Auditoria JSONL (`function_registry.py`, `troubleshoot_view.py`, `sheets.py`):** Nova seção de configuração na aba Sistema (`SettingsSheet`) e painel consolidado em `StatsSheet -> Registros` com *Log de Sessão*, *Auditoria (JSONL)* (`SecurityAuditLog.read_recent`) e *Registro de Funções* em tempo real para Windows e Linux.
+
+### Compatibilidade expandida Linux (Arch Linux Kernel 7.2+ / KDE Plasma 6) e instalador Windows unificado
+- **Portal Wayland persistente e `/dev/uinput` em uma autorização (`linux_platform.py`, `wayland_portal.py`, `capturer.py`):** Suporte a `persist_mode=2` com `restore_token` (`~/.local/share/dav/wayland_portal_restore.json`), backend prioritário PipeWire `pw-record` / `pw-cat`, detecção unificada de firewall (`firewalld`, `ufw`, `nftables`), instalação opcional nativa via `packaging/arch/PKGBUILD` e remoção de bibliotecas `libstdc++`/`libgcc_s` conflitantes do bundle PyInstaller.
+- **Instalador Windows com ViGEmBus em UAC único (`dav_installer_win.py`):** Integração da verificação SHA-256 e instalação silenciosa do `ViGEmBusSetup_x64.msi` junto às regras de Firewall privado em uma única solicitação UAC.
+
+---
+
 ## [5.3.0] — 2026-12-02
 
 ### Blindagem criptográfica fail-closed e proteção de credenciais (`transport_p2p`)

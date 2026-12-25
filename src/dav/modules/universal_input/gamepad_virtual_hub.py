@@ -31,6 +31,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.dav.kernel.linux_platform import inspect_uinput_status
 from src.dav.modules.universal_input.models import (
     ControllerKind,
     GamepadButtonMask,
@@ -458,12 +459,14 @@ def check_host_gamepad_driver_status() -> Dict[str, Any]:
             "driver_ready": bool(has_vgamepad and bus_ready),
         }
 
-    uinput_ok = any(os.path.exists(p) and os.access(p, os.W_OK) for p in ("/dev/uinput", "/dev/input/uinput"))
+    uinfo = inspect_uinput_status()
     return {
         "platform": "linux",
         "driver_name": "Linux Kernel /dev/uinput",
         "python_lib_installed": True,
-        "driver_ready": uinput_ok,
+        "driver_ready": bool(uinfo["writable"]),
+        "uinput_status": uinfo["status"],
+        "needs_module": bool(uinfo["needs_module"]),
     }
 
 

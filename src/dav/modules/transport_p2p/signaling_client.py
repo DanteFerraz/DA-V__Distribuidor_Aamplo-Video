@@ -577,6 +577,10 @@ class P2PChannelClient:
         on_paired_callback: Optional[Callable[[dict], None]] = None,
         bound_sock: Optional[socket.socket] = None,
         endpoint_info: Optional[Dict[str, object]] = None,
+        mode: str = "ephemeral",
+        owner_proof: str = "",
+        auth_salt: str = "",
+        auto_keepalive: bool = False,
     ) -> Optional[dict]:
         self._ensure_local_rendezvous()
         try:
@@ -606,6 +610,7 @@ class P2PChannelClient:
             clean_pin = normalize_pin(pin)
             payload_dict: Dict[str, object] = {
                 "pin": clean_pin,
+                "mode": mode if mode in ("ephemeral", "unattended") else "ephemeral",
                 "node_name": node_name,
                 "local_ip": loc_ip,
                 "local_port": eff_local_port,
@@ -613,6 +618,10 @@ class P2PChannelClient:
                 "candidates": candidates,
                 "nat_type": nat_type,
             }
+            if owner_proof:
+                payload_dict["owner_proof"] = owner_proof
+            if auth_salt:
+                payload_dict["auth_salt"] = auth_salt
             if pub_ip:
                 payload_dict["public_ip"] = pub_ip
             if pub_ipv6:
@@ -673,18 +682,26 @@ class P2PChannelClient:
                             canonicalize_ip(str(peer.get("local_ip") or "")),
                             peer.get("local_port"),
                         )
-                        now_m = time.monotonic()
                         # Com `peer_index` explicito, cada novo indice e um evento real; sem indice, suprime 60s
-                        dedup_ttl = 1.5 if explicit_idx is not None else _LEGACY_DEDUP_WINDOW_SEC
+                        if explicit_idx is not None:
+                            sig_key: Tuple[object, ...] = (peer_sig, explicit_idx)
+                            if sig_key in dispatched_peers:
+                                return
+                            dispatched_peers[sig_key] = time.monotonic()
+                            paired_once = True
+                            on_paired_callback(peer)
+                            return
+
+                        now_m = time.monotonic()
                         last_ts = dispatched_peers.get(peer_sig)
-                        if last_ts is None or (now_m - last_ts) >= dedup_ttl:
+                        if last_ts is None or (now_m - last_ts) >= _LEGACY_DEDUP_WINDOW_SEC:
                             dispatched_peers[peer_sig] = now_m
                             paired_once = True
                             on_paired_callback(peer)
 
                     while self.is_running:
                         try:
-                            sse_path = f"/p2p/events?pin={clean_pin}&token={token}"
+                            sse_path = f"/p2p/events?pin={clean_pin}&token={token}&since_index={poll_since_idx}"
                             with self._urlopen_resilient(
                                 sse_path,
                                 headers={"Accept": "text/event-stream"},
@@ -753,10 +770,65 @@ class P2PChannelClient:
                 t = threading.Thread(target=_sse_or_poll_worker, daemon=True, name=f"P2P-SSE-{clean_pin}")
                 t.start()
 
+            if auto_keepalive or mode == "unattended":
+                def _heartbeat_worker():
+                    while self.is_running and self._registered_pin == clean_pin and self._registered_token == str(token):
+                        for _ in range(60):
+                            if not self.is_running or self._registered_pin != clean_pin:
+                                return
+                            time.sleep(1.0)
+                        try:
+                            self.send_heartbeat(clean_pin, str(token), bound_sock=bound_sock)
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_heartbeat_worker, daemon=True, name=f"P2P-HB-{clean_pin}").start()
+
             return reg_data
 
         except Exception as exc:
             logger.warning(f"Falha ao registrar PIN no Rendezvous ({self.base_url}): {exc}")
+            return None
+
+    def send_heartbeat(
+        self,
+        pin: str,
+        token: str,
+        bound_sock: Optional[socket.socket] = None,
+    ) -> Optional[dict]:
+        """Renova TTL no Rendezvous para instancias em standby/bandeja e atualiza IP se mudar."""
+        payload: Dict[str, object] = {
+            "pin": normalize_pin(pin),
+            "token": str(token),
+        }
+        if bound_sock is not None:
+            try:
+                ep = discover_socket_endpoint(bound_sock, self.rendezvous_host, self.stun_port)
+                if ep.get("local_ip"):
+                    payload["local_ip"] = ep["local_ip"]
+                if ep.get("local_port"):
+                    payload["local_port"] = ep["local_port"]
+                if ep.get("public_ip"):
+                    payload["public_ip"] = ep["public_ip"]
+                if ep.get("public_port"):
+                    payload["public_port"] = ep["public_port"]
+                if ep.get("public_ipv6"):
+                    payload["public_ipv6"] = ep["public_ipv6"]
+                if ep.get("public_ipv6_port"):
+                    payload["public_ipv6_port"] = ep["public_ipv6_port"]
+                if ep.get("candidates"):
+                    payload["candidates"] = ep["candidates"]
+            except Exception:
+                pass
+        try:
+            with self._urlopen_resilient(
+                "/p2p/heartbeat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                timeout=4.0,
+            ) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
             return None
 
     def stop(self):

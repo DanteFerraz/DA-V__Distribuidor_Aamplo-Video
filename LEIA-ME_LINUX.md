@@ -1,6 +1,9 @@
-# DA-V v5.0.0 — Guia Operacional e Técnico para Linux
+# DA-V v5.4.0 — Guia Operacional e Técnico para Linux
 
-Documentação dedicada à instalação, compilação e operação do **DA-V (Distribuidor Amplo de Vídeo)** em distribuições Linux modernas (**Ubuntu 22.04 / 24.04 / 26.04 LTS**, **Debian 12+**, **Fedora 40+** e **Arch Linux**).
+Documentação dedicada à instalação, compilação e operação do **DA-V (Distribuidor Amplo de Vídeo)** em distribuições Linux modernas (**Arch Linux Kernel 7.2+ / CachyOS / EndeavourOS / Manjaro**, **Ubuntu 22.04 / 24.04 / 26.04 LTS**, **Debian 12+** e **Fedora 40+**).
+
+> **Novidade v5.4.0 — Segundo Plano (`--tray`), Acesso Não Supervisionado e Registro de Funções:**
+> Configure um ID Fixo + senha (`Scrypt` + `CPace-X25519 PAKE`) em *Configurações -> Sistema -> Acesso Não Supervisionado*, ative **Manter na Bandeja** (Standby com `0%` de carga de captura até a chegada de um cliente, com suporte a até 4 sessões simultâneas e autostart KDE via `~/.config/autostart/dav-tray.desktop`) e acompanhe o *Registro de Funções* e a *Auditoria (JSONL)* em *Estatísticas -> Registros*.
 
 ---
 
@@ -13,7 +16,7 @@ chmod +x install_linux.sh
 ./install_linux.sh
 ```
 
-O script desempacota automaticamente o arquivo `.tar.gz` (ou baixa a última release oficial do GitHub caso nenhum arquivo local seja encontrado), verifica as bibliotecas gráficas da distribuição (`libxcb-cursor0` / PipeWire) e **abre imediatamente o Instalador Gráfico Glassmorphism** para que você configure os atalhos da Área de Trabalho, a associação de convites `dav://` e as portas do firewall UFW antes de iniciar o aplicativo.
+O script desempacota automaticamente o arquivo `.tar.gz` (ou baixa a última release oficial do GitHub caso nenhum arquivo local seja encontrado), verifica as bibliotecas gráficas da distribuição (`xcb-cursor`, PipeWire, `sdl2-compat`, `python-gobject`), configura em **1 única autorização `sudo`** a regra `udev` do `/dev/uinput` (`TAG+="uaccess"`) e as portas UDP do firewall ativo (`firewalld`, `ufw` ou `nftables`), abrindo em seguida o Instalador Gráfico Glassmorphism.
 
 ---
 
@@ -48,13 +51,23 @@ sudo apt update && sudo apt install -y \
     libxkbcommon-x11-0 ffmpeg ufw git
 ```
 
-### Arch Linux / Manjaro
+### Arch Linux (Kernel 7.2+, Python 3.14, KDE Plasma 6) / Manjaro / EndeavourOS / CachyOS
 
 ```bash
-sudo pacman -Syu --noconfirm \
-    base-devel cmake ninja libx11 libxext libxrandr libxfixes \
-    mesa ffmpeg python python-pip ufw git
+sudo pacman -Syu --needed --noconfirm \
+    base-devel cmake ninja libx11 libxext libxrandr libxfixes libxtst \
+    xcb-util-cursor libxkbcommon-x11 qt6-wayland mesa \
+    pipewire wireplumber pipewire-pulse gstreamer gst-plugins-base \
+    gst-plugin-pipewire python python-pip python-gobject \
+    xdg-desktop-portal xdg-desktop-portal-kde \
+    sdl2-compat polkit desktop-file-utils hicolor-icon-theme gtk-update-icon-cache ffmpeg git
 ```
+
+> **Notas específicas para Arch Kernel 7.2+ e KDE Plasma 6:**
+> - **Compositor:** troque `xdg-desktop-portal-kde` por `xdg-desktop-portal-hyprland`, `xdg-desktop-portal-wlr` (Sway) ou `xdg-desktop-portal-gnome` caso use outro compositor.
+> - **Persistência Wayland 1x:** o `WaylandPortalCapturer` envia `persist_mode=2` e salva o `restore_token` em `~/.local/share/dav/wayland_portal_restore.json` (`0600`) para evitar diálogos repetidos no KWin.
+> - **`/dev/uinput` sem prompts repetidos:** o `install_linux.sh` e a receita `packaging/arch/PKGBUILD` provisionam `/etc/modules-load.d/dav-uinput.conf` e `/etc/udev/rules.d/99-dav-uinput.rules` (`TAG+="uaccess"`).
+> - **Instalação nativa via PKGBUILD:** opcionalmente, execute `cd packaging/arch && makepkg -si`.
 
 ### Fedora 40+ / RHEL 9 / Oracle Linux 9
 
@@ -117,14 +130,21 @@ Artefatos gerados em `build/`:
 
 ---
 
-## 5. Portas de Rede e Firewall (UFW)
+## 5. Portas de Rede e Firewall (`firewalld`, `UFW` e `nftables`)
 
-O DA-V v3.1 utiliza as seguintes portas UDP para pareamento local e P2P direto:
+O DA-V utiliza as seguintes portas UDP para pareamento local e P2P direto:
 
 - **`9000:9020/udp`** (e faixa auxiliar `19000:19010/udp`): Streaming de vídeo a 60 FPS e sondas de perfuração de NAT (`DAV_P2P_SYN` / `DAV_P2P_ACK`).
 - **`9005/udp`**: Descoberta automática de máquinas na mesma rede local (`LanBeaconService`).
 
-Para liberar no Ubuntu/Debian com UFW ativo:
+No Arch Linux / EndeavourOS / Fedora com **`firewalld`**:
+
+```bash
+sudo firewall-cmd --add-port=9000-9020/udp --add-port=19000-19010/udp --add-port=9005/udp
+sudo firewall-cmd --permanent --add-port=9000-9020/udp --add-port=19000-19010/udp --add-port=9005/udp
+```
+
+No Ubuntu/Debian (ou Arch com **UFW** ativo):
 
 ```bash
 sudo ufw allow 9000:9020/udp comment 'DA-V P2P Video Stream'

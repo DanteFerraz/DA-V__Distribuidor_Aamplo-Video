@@ -1,4 +1,4 @@
-# DA-V v4.9.0 — Guia Rapido Linux
+# DA-V v5.4.0 — Guia Rapido Linux
 
 Guia objetivo para instalar, executar e gerar o pacote compilado `.tar.gz` do **DA-V (Distribuidor Amplo de Video)** no Linux (Ubuntu 22.04/24.04/26.04, Debian 12+, Fedora 40+ e Arch Linux), com suporte completo a **X11**, **Wayland (PipeWire / XDG Portal)** e **P2P Single-Socket + Blind Relay**.
 
@@ -37,13 +37,16 @@ sudo dnf install -y \
   mesa-libGL-devel libxkbcommon-x11 ffmpeg-free
 ```
 
-### Arch Linux
+### Arch Linux (Kernel 7.2+ / KDE Plasma 6 / Python 3.14)
 ```bash
-sudo pacman -Syu --noconfirm \
+sudo pacman -Syu --needed --noconfirm \
   base-devel cmake ninja python python-pip python-gobject \
-  gst-plugin-pipewire libx11 libxext libxfixes libxrandr \
-  mesa libxkbcommon-x11 ffmpeg
+  pipewire wireplumber pipewire-pulse gstreamer gst-plugins-base gst-plugin-pipewire \
+  xdg-desktop-portal xdg-desktop-portal-kde qt6-wayland \
+  libx11 libxext libxfixes libxrandr libxtst xcb-util-cursor libxkbcommon-x11 \
+  mesa sdl2-compat polkit desktop-file-utils hicolor-icon-theme gtk-update-icon-cache ffmpeg
 ```
+*(Ou instale diretamente como pacote nativo Arch com `cd packaging/arch && makepkg -si`.)*
 
 ---
 
@@ -61,6 +64,7 @@ Na primeira execucao, o script cria `.venv`, instala as dependencias de `require
 Modos uteis via CLI:
 ```bash
 ./launch_dav.sh --test                          # Executa a suite pytest e E2E
+./launch_dav.sh --tray                          # Inicia na bandeja em standby (se configurado)
 ./launch_dav.sh --daemon --port 9000 --pin 845-747
 ./launch_dav.sh --auto-recv --pin 845-747       # Conecta direto como Receptor
 ```

@@ -35,6 +35,7 @@ from src.dav.modules.remote_desktop.security_gate import (
     WorkspacePermissions,
 )
 from src.dav.modules.remote_desktop.service import RemoteDesktopService
+from src.dav.modules.remote_desktop.unattended_store import sanitize_unattended_permissions
 from src.dav.modules.remote_desktop.workspace_agent import WorkspaceAgent
 from src.dav.modules.transport_p2p.blind_relay import (
     MAGIC_RLY2,
@@ -43,7 +44,11 @@ from src.dav.modules.transport_p2p.blind_relay import (
 )
 from src.dav.modules.transport_p2p.candidates import is_lan_address
 from src.dav.modules.transport_p2p.crypto_pake import MAGIC_PAKE_ACK, MAGIC_PAKE_SYN, PakeRateLimiter
-from src.dav.modules.transport_p2p.data_plane import DataPlaneSender
+from src.dav.modules.transport_p2p.data_plane import (
+    MAGIC_SALT_REQ,
+    DataPlaneSender,
+    build_salt_probe_response,
+)
 from src.dav.modules.transport_p2p.dualstack import (
     canonicalize_ip,
     format_url_host,
@@ -90,13 +95,24 @@ class SenderWorker:
         on_remote_event: Optional[Callable[[str, Any], None]] = None,
         require_host_approval: bool = False,
         relay_token: str = "",
+        auth_mode: str = "interactive",
+        host_id: str = "",
+        auth_salt_hex: str = "",
+        unattended_perms: Optional[Dict[str, bool]] = None,
+        standby_capture: bool = False,
     ):
         self.sock = sock
         self.capturer = capturer
         self.encoder = encoder
         self.pin = pin
         self.clean_pin = pin.replace("-", "").replace(" ", "").strip()
-        self.require_host_approval = bool(require_host_approval)
+        self.auth_mode = "unattended" if str(auth_mode).lower() == "unattended" else "interactive"
+        self.host_id = str(host_id or "")
+        self.auth_salt_hex = str(auth_salt_hex or "")
+        self._unattended_perms = sanitize_unattended_permissions(unattended_perms or initial_permissions)
+        self._standby_capture = bool(standby_capture or (self.auth_mode == "unattended" and not target_ip))
+        self._capturer_started = False
+        self.require_host_approval = False if self.auth_mode == "unattended" else bool(require_host_approval)
         self._primary_approved: bool = not self.require_host_approval
         self._primary_approval_requested: bool = False
         self._rate_limiter = PakeRateLimiter()
@@ -164,8 +180,16 @@ class SenderWorker:
         if self.target_ip:
             self.dp.set_target_mtu_for_ip(self.target_ip)
 
-        init_perms = WorkspacePermissions.from_dict(initial_permissions or {})
-        self.security_gate = security_gate or SecurityGate(initial_perms=init_perms)
+        init_perms = (
+            self._unattended_perms
+            if self.auth_mode == "unattended"
+            else WorkspacePermissions.from_dict(initial_permissions or {})
+        )
+        self.security_gate = security_gate or SecurityGate(
+            initial_perms=init_perms,
+            allow_shell_policy=False if self.auth_mode == "unattended" else None,
+        )
+        self._primary_last_seen = time.monotonic()
         if input_injector is not None:
             self.input_injector = input_injector
         else:
@@ -191,7 +215,9 @@ class SenderWorker:
 
     def start(self) -> None:
         self._running = True
-        self.capturer.start()
+        if not self._standby_capture:
+            self.capturer.start()
+            self._capturer_started = True
         self._ctrl_thread = threading.Thread(target=self._control_rx_loop, daemon=True, name="DAV-Sender-CtrlRX")
         self._ctrl_thread.start()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="DAV-Sender-Loop")
@@ -233,6 +259,7 @@ class SenderWorker:
             except Exception:
                 pass
         self.capturer.close()
+        self._capturer_started = False
         self.encoder.close()
         if self.audio_encoder is not None:
             try:
@@ -258,7 +285,7 @@ class SenderWorker:
     def has_any_confirmed_peer(self) -> bool:
         if self.dp.pake.confirmed and self._primary_approved:
             return True
-        return any(e["dp"].pake.confirmed and e.get("approved", False) for e in self._extra_peers.values())
+        return any(e["dp"].pake.confirmed and e.get("approved", False) for e in list(self._extra_peers.values()))
 
     def approve_peer(self, peer_id: str) -> bool:
         if peer_id == "peer:primary":
@@ -269,7 +296,7 @@ class SenderWorker:
                 self.workspace_agent.broadcast_permissions()
             SecurityAuditLog.record("peer_approved", {"peer_id": peer_id, "ip": self.target_ip})
             return True
-        for ex in self._extra_peers.values():
+        for ex in list(self._extra_peers.values()):
             if ex["peer_id"] == peer_id:
                 ex["approved"] = True
                 self._is_streaming_active = True
@@ -361,20 +388,28 @@ class SenderWorker:
         self._use_http_relay = False
 
     def _create_extra_peer_entry(self, peer_nonce: bytes, addr: Tuple[str, int], dp_inst: Optional[DataPlaneSender] = None) -> Dict[str, Any]:
-        # Isolamento Zero-Trust (CRIT-05): peer adicional recebe SecurityGate proprio.
-        # Controle de SO (mouse/teclado, clipboard, arquivos, shell, admin) NUNCA e herdado;
-        # apenas gamepads virtuais acompanham a politica co-op do Host (se habilitada e aprovada).
-        peer_gate = SecurityGate(
-            initial_perms=WorkspacePermissions(
-                allow_gamepad=bool(self.security_gate.permissions.allow_gamepad),
+        if self.auth_mode == "unattended":
+            peer_gate = SecurityGate(
+                initial_perms=sanitize_unattended_permissions(self.security_gate.permissions.to_dict()),
+                allow_shell_policy=False,
             )
-        )
+            approved_init = True
+        else:
+            # Isolamento Zero-Trust (CRIT-05): peer adicional recebe SecurityGate proprio.
+            # Controle de SO (mouse/teclado, clipboard, arquivos, shell, admin) NUNCA e herdado;
+            # apenas gamepads virtuais acompanham a politica co-op do Host (se habilitada e aprovada).
+            peer_gate = SecurityGate(
+                initial_perms=WorkspacePermissions(
+                    allow_gamepad=bool(self.security_gate.permissions.allow_gamepad),
+                )
+            )
+            approved_init = not self.require_host_approval
         entry: Dict[str, Any] = {
             "peer_id": f"peer:{peer_nonce.hex()[:12]}",
             "addr": (addr[0], int(addr[1])),
             "last_seen": time.monotonic(),
             "gate": peer_gate,
-            "approved": not self.require_host_approval,
+            "approved": approved_init,
             "approval_requested": False,
         }
         dp_obj = dp_inst or DataPlaneSender(
@@ -400,7 +435,7 @@ class SenderWorker:
                 wf = self.workspace_agent.channel.send_unreliable(WsMsgType.GAMEPAD_RUMBLE, rumble_payload)
                 self.dp.send_workspace_datagram(wf)
             return
-        for entry in self._extra_peers.values():
+        for entry in list(self._extra_peers.values()):
             if entry["peer_id"] == peer_id and entry["dp"].pake.confirmed:
                 wf = entry["ws_agent"].channel.send_unreliable(WsMsgType.GAMEPAD_RUMBLE, rumble_payload)
                 entry["dp"].send_workspace_datagram(wf)
@@ -409,7 +444,7 @@ class SenderWorker:
     def _broadcast_permissions_all(self) -> None:
         if self.dp.pake.confirmed:
             self.workspace_agent.broadcast_permissions()
-        for entry in self._extra_peers.values():
+        for entry in list(self._extra_peers.values()):
             if entry["dp"].pake.confirmed:
                 entry["ws_agent"].broadcast_permissions()
 
@@ -427,7 +462,7 @@ class SenderWorker:
             if self.dp.pake.confirmed:
                 self._send_rumble_to_peer("peer:primary", raw_req)
                 sent_any = True
-            for entry in self._extra_peers.values():
+            for entry in list(self._extra_peers.values()):
                 if entry["dp"].pake.confirmed:
                     self._send_rumble_to_peer(entry["peer_id"], raw_req)
                     sent_any = True
@@ -438,7 +473,7 @@ class SenderWorker:
         updated = self.security_gate.update_permissions(**perms)
         # Propaga apenas alteracao de gamepad co-op aos peers extras; controle de SO permanece isolado
         if "allow_gamepad" in perms and perms["allow_gamepad"] is not None:
-            for ex in self._extra_peers.values():
+            for ex in list(self._extra_peers.values()):
                 ex["gate"].update_permissions(allow_gamepad=bool(updated.allow_gamepad))
         if not updated.allow_input and self.input_injector is not None:
             self.input_injector.release_all()
@@ -452,7 +487,7 @@ class SenderWorker:
     def set_peer_permissions(self, peer_id: str, **perms: bool) -> Optional[Dict[str, bool]]:
         if peer_id == "peer:primary":
             return self.set_remote_permissions(**perms)
-        for ex in self._extra_peers.values():
+        for ex in list(self._extra_peers.values()):
             if ex["peer_id"] == peer_id:
                 snap = ex["gate"].update_permissions(**perms).to_dict()
                 if ex["dp"].pake.confirmed and ex.get("approved"):
@@ -462,7 +497,7 @@ class SenderWorker:
 
     def panic_revoke_remote(self) -> Dict[str, bool]:
         updated = self.security_gate.panic_revoke_all()
-        for ex in self._extra_peers.values():
+        for ex in list(self._extra_peers.values()):
             ex["gate"].panic_revoke_all()
         if self.input_injector is not None:
             self.input_injector.release_all()
@@ -537,7 +572,7 @@ class SenderWorker:
                 known_eps.add(self._target_ep)
             for ip, p, _ in self.candidates:
                 known_eps.add((canonicalize_ip(ip), int(p)))
-            for ex in self._extra_peers.values():
+            for ex in list(self._extra_peers.values()):
                 known_eps.add(ex["addr"])
             if new_ep_set and (new_ep_set & known_eps):
                 return
@@ -604,7 +639,7 @@ class SenderWorker:
                 if enc_pkt:
                     if self.dp.pake.confirmed and self._primary_approved:
                         self.dp.send_audio_frame(enc_pkt, is_lbrr=use_lbrr)
-                    for entry in self._extra_peers.values():
+                    for entry in list(self._extra_peers.values()):
                         if entry["dp"].pake.confirmed and entry.get("approved"):
                             entry["dp"].send_audio_frame(enc_pkt, is_lbrr=use_lbrr)
             except Exception:
@@ -651,6 +686,12 @@ class SenderWorker:
                 self._send_lan_upgrade_probe()
 
             if self.has_any_confirmed_peer() and self._is_streaming_active:
+                if not self._capturer_started:
+                    if self.capturer.start():
+                        self._capturer_started = True
+                    else:
+                        time.sleep(0.05)
+                        continue
                 if self.capturer.grab_into(self._frame_buffer):
                     payload = self.encoder.encode(self._frame_buffer)
                     if payload:
@@ -668,7 +709,7 @@ class SenderWorker:
                             )
                             pkts += p1
                             f_bytes += b1
-                        for entry in self._extra_peers.values():
+                        for entry in list(self._extra_peers.values()):
                             if entry["dp"].pake.confirmed and entry.get("approved"):
                                 pe, be, _ = entry["dp"].send_video_frame(
                                     payload,
@@ -682,6 +723,12 @@ class SenderWorker:
                         self._last_frame_sent_mono = time.perf_counter()
                         total_packets += pkts
                         total_bytes += f_bytes
+            elif self._standby_capture and self._capturer_started:
+                try:
+                    self.capturer.close()
+                except Exception:
+                    pass
+                self._capturer_started = False
 
             now = time.perf_counter()
             if now - last_stat_time >= 0.5:
@@ -735,6 +782,7 @@ class SenderWorker:
                         if entry["dp"].pake.confirmed:
                             for rf in entry["ws_agent"].channel.poll_retransmits(now_mono=now_m):
                                 entry["dp"].send_workspace_datagram(rf)
+                    self._check_stale_peers(now_m)
             except Exception:
                 time.sleep(0.002)
 
@@ -758,6 +806,8 @@ class SenderWorker:
                 prof = ClientKeyboardProfileDTO.from_dict(d).to_dict()
                 self.client_keyboard_profiles[peer_id] = prof
                 self._emit_remote("client_kb_profile", {"peer_id": peer_id, **prof})
+            elif msg.msg_type == WsMsgType.PEER_BYE:
+                self.disconnect_peer(peer_id, reason="peer_bye")
             elif msg.msg_type == WsMsgType.GAMEPAD_RUMBLE_ACK:
                 ack = RumbleAckDTO.from_json_bytes(msg.payload)
                 if ack is not None:
@@ -811,6 +861,11 @@ class SenderWorker:
         if in_pkt.is_critical_transition:
             self._input_wake_evt.set()
 
+    def _active_peer_count(self) -> int:
+        cnt = 1 if (self.dp.pake.confirmed and self._primary_approved) else 0
+        cnt += sum(1 for v in list(self._extra_peers.values()) if v["dp"].pake.confirmed and v.get("approved"))
+        return cnt
+
     def _poll_incoming_control_unlocked(self) -> None:
         incoming_batch: List[Tuple[bytes, Tuple[str, int], bool]] = []
         while self._http_rx_queue:
@@ -838,6 +893,14 @@ class SenderWorker:
             if not pkt:
                 continue
             if not from_http_relay and self._rate_limiter.is_blocked(addr[0]):
+                continue
+
+            if pkt.startswith(MAGIC_SALT_REQ):
+                rsp = build_salt_probe_response(self.auth_mode, self.host_id or self.pin, self.auth_salt_hex)
+                if from_http_relay and self._http_relay is not None:
+                    self._http_relay.send_datagram(rsp)
+                else:
+                    sendto_dualstack(self.sock, rsp, addr[0], int(addr[1]))
                 continue
 
             is_pake_pkt = (
@@ -875,6 +938,21 @@ class SenderWorker:
                                 except TypeError:
                                     self.encoder.request_keyframe()
                                 extra_entry["ws_agent"].broadcast_permissions()
+                                if self.auth_mode == "unattended":
+                                    SecurityAuditLog.record(
+                                        "unattended_session_authenticated",
+                                        {"peer_id": extra_entry["peer_id"], "ip": addr[0]},
+                                    )
+                                    self._emit_remote(
+                                        "unattended_peer_connected",
+                                        {
+                                            "peer_id": extra_entry["peer_id"],
+                                            "ip": addr[0],
+                                            "port": int(addr[1]),
+                                            "active_peers": self._active_peer_count(),
+                                            "perms": extra_entry["gate"].permissions.to_dict(),
+                                        },
+                                    )
                             elif not extra_entry.get("approval_requested"):
                                 extra_entry["approval_requested"] = True
                                 self._emit_remote(
@@ -893,7 +971,7 @@ class SenderWorker:
 
             handled_by_extra = False
             if not is_pake_pkt and self._extra_peers:
-                for extra_entry in self._extra_peers.values():
+                for extra_entry in list(self._extra_peers.values()):
                     if extra_entry["addr"] == addr:
                         ex_evt, ex_payload = extra_entry["dp"].handle_incoming_packet(pkt)
                         if ex_evt != "other":
@@ -919,12 +997,18 @@ class SenderWorker:
             if evt == "pake_locked":
                 if not from_http_relay:
                     self._rate_limiter.block_ip(addr[0], duration_sec=300.0)
+                ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
+                SecurityAuditLog.record(ev_name, {"ip": addr[0]})
                 self._emit_remote("security_lockout", {"ip": addr[0]})
                 continue
             if is_pake_pkt and evt == "ignored" and pkt.startswith(MAGIC_PAKE_ACK) and not from_http_relay:
                 if self._rate_limiter.record_failure(addr[0]):
+                    ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
+                    SecurityAuditLog.record(ev_name, {"ip": addr[0]})
                     self._emit_remote("security_lockout", {"ip": addr[0]})
                 continue
+            if evt != "other":
+                self._primary_last_seen = time.monotonic()
             if evt in ("pake_confirmed", "pake_ack"):
                 from_udp_relay = bool((not from_http_relay) and self.relay_addr and addr == self.relay_addr)
                 from_any_relay = from_http_relay or from_udp_relay
@@ -976,6 +1060,7 @@ class SenderWorker:
                     else:
                         sendto_dualstack(self.sock, reply_ack, addr[0], addr[1])
                 if evt == "pake_confirmed":
+                    self._primary_last_seen = time.monotonic()
                     if self._primary_approved:
                         self._is_streaming_active = True
                         try:
@@ -983,6 +1068,21 @@ class SenderWorker:
                         except TypeError:
                             self.encoder.request_keyframe()
                         self.workspace_agent.broadcast_permissions()
+                        if self.auth_mode == "unattended":
+                            SecurityAuditLog.record(
+                                "unattended_session_authenticated",
+                                {"peer_id": "peer:primary", "ip": self.target_ip or addr[0]},
+                            )
+                            self._emit_remote(
+                                "unattended_peer_connected",
+                                {
+                                    "peer_id": "peer:primary",
+                                    "ip": self.target_ip or addr[0],
+                                    "port": int(addr[1]),
+                                    "active_peers": self._active_peer_count(),
+                                    "perms": self.security_gate.permissions.to_dict(),
+                                },
+                            )
                     elif not self._primary_approval_requested:
                         self._primary_approval_requested = True
                         self._emit_remote(
@@ -1031,3 +1131,96 @@ class SenderWorker:
         ep = self._target_ep
         if ep:
             sendto_dualstack(self.sock, pkt, ep[0], ep[1])
+
+    def _check_stale_peers(self, now_mono: float, idle_timeout: float = 18.0) -> None:
+        for p_k, entry in list(self._extra_peers.items()):
+            if entry["dp"].pake.confirmed and (now_mono - float(entry.get("last_seen", now_mono))) >= idle_timeout:
+                self.disconnect_peer(entry["peer_id"], reason="timeout")
+        if self.dp.pake.confirmed and (now_mono - float(self._primary_last_seen)) >= idle_timeout:
+            self.disconnect_peer("peer:primary", reason="timeout")
+
+    def disconnect_peer(self, peer_id: str, reason: str = "disconnect") -> bool:
+        """Desconecta apenas um peer especifico, promovendo outro ativo ou retomando standby 0%."""
+        if peer_id != "peer:primary":
+            for p_k, ex_entry in list(self._extra_peers.items()):
+                if ex_entry["peer_id"] == peer_id:
+                    ip = ex_entry["addr"][0]
+                    try:
+                        ex_entry["ws_agent"].close()
+                    except Exception:
+                        pass
+                    self.gamepad_hub.remove_peer(peer_id)
+                    del self._extra_peers[p_k]
+                    rem = self._active_peer_count()
+                    SecurityAuditLog.record("session_peer_disconnected", {"peer_id": peer_id, "ip": ip, "reason": reason})
+                    self._emit_remote(
+                        "peer_disconnected",
+                        {"peer_id": peer_id, "ip": ip, "reason": reason, "remaining_peers": rem},
+                    )
+                    return True
+            return False
+
+        old_ip = self.target_ip
+        if self.input_injector is not None:
+            try:
+                self.input_injector.release_all()
+            except Exception:
+                pass
+        self.gamepad_hub.remove_peer("peer:primary")
+        try:
+            self.workspace_agent.close()
+        except Exception:
+            pass
+        SecurityAuditLog.record("session_peer_disconnected", {"peer_id": "peer:primary", "ip": old_ip, "reason": reason})
+
+        promoted_key = next(
+            (k for k, v in list(self._extra_peers.items()) if v["dp"].pake.confirmed and v.get("approved")),
+            None,
+        )
+        if promoted_key is not None:
+            ex = self._extra_peers.pop(promoted_key)
+            self.dp = ex["dp"]
+            self.dp.pacer._send_fn = self._send_packet
+            self._primary_approved = True
+            self._target_ep = ex["addr"]
+            self.target_ip, self.target_port = ex["addr"][0], int(ex["addr"][1])
+            self.dp.set_target_mtu_for_ip(self.target_ip)
+            self._punch_locked = True
+            self._primary_last_seen = time.monotonic()
+            self.security_gate = ex["gate"]
+            self.workspace_agent = ex["ws_agent"]
+            self.workspace_agent.set_send_wire_fn(lambda wf: self.dp.send_workspace_datagram(wf))
+            rem = self._active_peer_count()
+            self._emit_remote(
+                "peer_disconnected",
+                {"peer_id": "peer:primary", "ip": old_ip, "reason": reason, "remaining_peers": rem},
+            )
+            return True
+
+        self._primary_approved = not self.require_host_approval
+        self._primary_approval_requested = False
+        self._punch_locked = False
+        self._use_relay = False
+        self._stop_http_relay()
+        self._target_ep = None
+        self.target_ip = ""
+        self.candidates.clear()
+        self._is_streaming_active = False
+        self._input_wake_evt.set()
+        self.dp = DataPlaneSender(
+            pin=self.pin,
+            send_raw_fn=self._send_packet,
+            initial_bitrate_kbps=self.encoder.bitrate_kbps,
+            fps=self.capturer.fps,
+        )
+        self.workspace_agent = WorkspaceAgent(
+            gate=self.security_gate,
+            on_clipboard_rx=lambda txt: self._emit_remote("clipboard", txt),
+            on_file_status=lambda st: self._emit_remote("file_status", st),
+            send_wire_fn=lambda wf: self.dp.send_workspace_datagram(wf),
+        )
+        self._emit_remote(
+            "peer_disconnected",
+            {"peer_id": "peer:primary", "ip": old_ip, "reason": reason, "remaining_peers": 0},
+        )
+        return True

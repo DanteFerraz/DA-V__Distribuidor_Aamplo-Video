@@ -23,10 +23,12 @@ from typing import Dict, List, Optional
 
 from src.ui.qt_compat import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     Qt,
     QTimer,
@@ -372,3 +374,350 @@ class UriConnectConfirmDialog(QDialog):
         btn_ok.clicked.connect(self.accept)
         row.addWidget(btn_ok, stretch=1)
         lay.addLayout(row)
+
+
+class UnattendedConfigDialog(QDialog):
+    """Configuracao de acesso nao supervisionado por ID fixo, senha Scrypt e bandeja."""
+
+    wayland_preauth_requested = Signal()
+
+    def __init__(
+        self,
+        status: Dict[str, object],
+        readiness: Optional[Dict[str, object]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._has_password = bool(status.get("has_password", False))
+        self._readiness = readiness or {}
+        self.setWindowTitle("Acesso Nao Supervisionado — DA-V")
+        self.setModal(True)
+        self.setMinimumWidth(480)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0b161b;
+                color: #ecfdf5;
+                font-family: 'Segoe UI', Inter, sans-serif;
+            }
+            QLabel { color: #ecfdf5; }
+            QLineEdit {
+                padding: 8px 10px;
+                border-radius: 8px;
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                background-color: rgba(15, 30, 36, 0.92);
+                color: #ffffff;
+                font-size: 13px;
+            }
+            QCheckBox { color: #e2e8f0; spacing: 8px; font-size: 12px; }
+            QFrame#panelBox {
+                background-color: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 10px;
+            }
+            QPushButton {
+                padding: 8px 16px;
+                border-radius: 8px;
+                font-weight: 700;
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #ffffff;
+            }
+            QPushButton#saveBtn {
+                background-color: #0d9488;
+                border-color: #2dd4bf;
+            }
+        """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        lbl_title = QLabel("Configuracao de Acesso Nao Supervisionado")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 800; color: #ffffff;")
+        lay.addWidget(lbl_title)
+
+        host_id = str(status.get("host_id") or "")
+        seal_backend = str(status.get("seal_backend") or "")
+        lbl_id = QLabel(
+            f"ID Fixo do Host: <b style='color:#2dd4bf;'>{host_id}</b>"
+            + (f"  |  Cofre: {seal_backend}" if seal_backend else "")
+        )
+        lbl_id.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl_id.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        lay.addWidget(lbl_id)
+
+        self.chk_enabled = QCheckBox("Ativar acesso remoto com ID fixo e senha do host")
+        self.chk_enabled.setChecked(bool(status.get("enabled", True)) or not self._has_password)
+        lay.addWidget(self.chk_enabled)
+
+        pwd_box = QFrame(self)
+        pwd_box.setObjectName("panelBox")
+        pwd_lay = QVBoxLayout(pwd_box)
+        pwd_lay.setContentsMargins(12, 10, 12, 10)
+        pwd_lay.setSpacing(8)
+
+        lbl_pwd = QLabel(
+            "Senha de acesso do host (KDF Scrypt + PAKE — minimo 8 caracteres):"
+            if not self._has_password
+            else "Alterar senha de acesso (deixe em branco para manter a senha atual):"
+        )
+        lbl_pwd.setWordWrap(True)
+        lbl_pwd.setStyleSheet("font-size: 12px; font-weight: 600; color: #a7f3d0;")
+        pwd_lay.addWidget(lbl_pwd)
+
+        self.txt_password = QLineEdit()
+        self.txt_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txt_password.setPlaceholderText(
+            "Deixe vazio para manter a senha configurada"
+            if self._has_password
+            else "Digite uma senha forte (minimo 8 caracteres)"
+        )
+        pwd_lay.addWidget(self.txt_password)
+
+        self.txt_confirm = QLineEdit()
+        self.txt_confirm.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txt_confirm.setPlaceholderText("Confirme a senha")
+        pwd_lay.addWidget(self.txt_confirm)
+
+        self.chk_show_pwd = QCheckBox("Exibir caracteres da senha")
+        self.chk_show_pwd.toggled.connect(self._toggle_pwd_echo)
+        pwd_lay.addWidget(self.chk_show_pwd)
+        lay.addWidget(pwd_box)
+
+        perms_box = QFrame(self)
+        perms_box.setObjectName("panelBox")
+        perms_lay = QVBoxLayout(perms_box)
+        perms_lay.setContentsMargins(12, 10, 12, 10)
+        perms_lay.setSpacing(6)
+
+        lbl_perms = QLabel("Permissoes padrao para clientes autenticados por senha (ate 4 usuarios simultaneos):")
+        lbl_perms.setWordWrap(True)
+        lbl_perms.setStyleSheet("font-size: 12px; font-weight: 600; color: #e2e8f0;")
+        perms_lay.addWidget(lbl_perms)
+
+        perms = dict(status.get("permissions") or {})
+        self.chk_input = QCheckBox("Permitir mouse e teclado")
+        self.chk_input.setChecked(bool(perms.get("allow_input", True)))
+        perms_lay.addWidget(self.chk_input)
+
+        self.chk_gamepad = QCheckBox("Permitir controles / gamepads virtuais")
+        self.chk_gamepad.setChecked(bool(perms.get("allow_gamepad", True)))
+        perms_lay.addWidget(self.chk_gamepad)
+
+        self.chk_clipboard = QCheckBox("Permitir area de transferencia")
+        self.chk_clipboard.setChecked(bool(perms.get("allow_clipboard", True)))
+        perms_lay.addWidget(self.chk_clipboard)
+
+        self.chk_files = QCheckBox("Permitir transferencia de arquivos")
+        self.chk_files.setChecked(bool(perms.get("allow_files", False)))
+        perms_lay.addWidget(self.chk_files)
+
+        lbl_lock = QLabel(
+            "Bloqueio permanente neste modo: terminal remoto (allow_shell) e elevacao UAC/Polkit ficam desativados."
+        )
+        lbl_lock.setWordWrap(True)
+        lbl_lock.setStyleSheet("font-size: 11px; color: #fcd34d;")
+        perms_lay.addWidget(lbl_lock)
+        lay.addWidget(perms_box)
+
+        tray_box = QFrame(self)
+        tray_box.setObjectName("panelBox")
+        tray_lay = QVBoxLayout(tray_box)
+        tray_lay.setContentsMargins(12, 10, 12, 10)
+        tray_lay.setSpacing(6)
+
+        self.chk_tray = QCheckBox("Manter DA-V na bandeja do sistema ao fechar janela (Standby 0% GPU)")
+        self.chk_tray.setChecked(bool(status.get("background_tray", True)))
+        tray_lay.addWidget(self.chk_tray)
+
+        self.chk_autostart = QCheckBox("Iniciar automaticamente na bandeja junto com o sistema (--tray)")
+        self.chk_autostart.setChecked(bool(status.get("autostart_tray", False)))
+        tray_lay.addWidget(self.chk_autostart)
+
+        self.lbl_platform = QLabel(self._format_platform_summary())
+        self.lbl_platform.setWordWrap(True)
+        self.lbl_platform.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        tray_lay.addWidget(self.lbl_platform)
+
+        self.btn_wayland_preauth = QPushButton("Pre-autorizar Captura Wayland (1x)")
+        self.btn_wayland_preauth.clicked.connect(self.wayland_preauth_requested.emit)
+        session_type = str(self._readiness.get("session_type", "")).lower()
+        import sys as _sys
+        show_wayland_btn = _sys.platform != "win32" and ("wayland" in session_type or not session_type)
+        self.btn_wayland_preauth.setVisible(show_wayland_btn)
+        tray_lay.addWidget(self.btn_wayland_preauth)
+        lay.addWidget(tray_box)
+
+        self.lbl_error = QLabel("")
+        self.lbl_error.setWordWrap(True)
+        self.lbl_error.setStyleSheet("font-size: 12px; font-weight: 700; color: #fca5a5;")
+        self.lbl_error.setVisible(False)
+        lay.addWidget(self.lbl_error)
+
+        row = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.clicked.connect(self.reject)
+        row.addWidget(btn_cancel)
+
+        btn_save = QPushButton("Salvar Configuracao")
+        btn_save.setObjectName("saveBtn")
+        btn_save.clicked.connect(self.accept)
+        row.addWidget(btn_save, stretch=1)
+        lay.addLayout(row)
+
+    def _toggle_pwd_echo(self, show: bool) -> None:
+        mode = QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+        self.txt_password.setEchoMode(mode)
+        self.txt_confirm.setEchoMode(mode)
+
+    def _format_platform_summary(self) -> str:
+        r = self._readiness or {}
+        if not r:
+            return "Diagnostico de ambiente disponivel em Registros -> Registro de Funcoes."
+        os_name = str(r.get("os", ""))
+        if os_name == "windows":
+            vigem = str(r.get("gamepad_driver") or ("ViGEmBus OK" if r.get("gamepad_ready") else "ViGEmBus Pendente"))
+            fw = str(r.get("firewall") or "")
+            return f"Ambiente Windows: Captura {r.get('display_backend', 'WGC')} | {vigem}" + (f" | {fw}" if fw else "")
+        distro = str(r.get("distro", "linux"))
+        disp = str(r.get("display_backend", "desktop"))
+        uinput = str(r.get("gamepad_driver") or ("OK" if r.get("gamepad_ready") else "Pendente"))
+        wl_tok = "OK" if r.get("wayland_restore_saved") else "Pendente"
+        return f"Ambiente {distro} ({disp}): {uinput} | Wayland token: {wl_tok}"
+
+    def set_wayland_status(self, message: str, ok: bool) -> None:
+        self.lbl_platform.setText(message)
+        self.lbl_platform.setStyleSheet(
+            "font-size: 11px; color: #86efac;" if ok else "font-size: 11px; color: #fcd34d;"
+        )
+
+    def accept(self) -> None:
+        pwd = self.txt_password.text()
+        confirm = self.txt_confirm.text()
+        if self.chk_enabled.isChecked() or pwd or confirm:
+            if not self._has_password and not pwd:
+                self.lbl_error.setText("Defina uma senha com no minimo 8 caracteres para ativar o modo.")
+                self.lbl_error.setVisible(True)
+                return
+            if pwd:
+                if len(pwd) < 8:
+                    self.lbl_error.setText("A senha precisa ter no minimo 8 caracteres.")
+                    self.lbl_error.setVisible(True)
+                    return
+                if pwd != confirm:
+                    self.lbl_error.setText("A confirmacao nao confere com a senha informada.")
+                    self.lbl_error.setVisible(True)
+                    return
+        self.lbl_error.setVisible(False)
+        super().accept()
+
+    def get_values(self) -> Dict[str, object]:
+        return {
+            "enabled": self.chk_enabled.isChecked(),
+            "password": self.txt_password.text(),
+            "permissions": {
+                "allow_input": self.chk_input.isChecked(),
+                "allow_gamepad": self.chk_gamepad.isChecked(),
+                "allow_clipboard": self.chk_clipboard.isChecked(),
+                "allow_files": self.chk_files.isChecked(),
+                "allow_shell": False,
+            },
+            "background_tray": self.chk_tray.isChecked(),
+            "autostart_tray": self.chk_autostart.isChecked(),
+        }
+
+
+class UnattendedPasswordPromptDialog(QDialog):
+    """Prompt modal de senha para conectar a um host em modo nao supervisionado."""
+
+    def __init__(self, target_display: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Autenticacao Nao Supervisionada — DA-V")
+        self.setModal(True)
+        self.setFixedWidth(440)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0b161b;
+                color: #ecfdf5;
+                font-family: 'Segoe UI', Inter, sans-serif;
+            }
+            QLabel { color: #ecfdf5; }
+            QLineEdit {
+                padding: 9px 12px;
+                border-radius: 8px;
+                border: 1px solid rgba(45, 212, 191, 0.45);
+                background-color: rgba(15, 30, 36, 0.94);
+                color: #ffffff;
+                font-size: 13px;
+            }
+            QCheckBox { color: #cbd5e1; spacing: 8px; font-size: 12px; }
+            QPushButton {
+                padding: 8px 16px;
+                border-radius: 8px;
+                font-weight: 700;
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #ffffff;
+            }
+            QPushButton#goBtn {
+                background-color: #0d9488;
+                border-color: #2dd4bf;
+            }
+        """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        lbl_h = QLabel("Host em Acesso Nao Supervisionado")
+        lbl_h.setStyleSheet("font-size: 15px; font-weight: 800; color: #ffffff;")
+        lay.addWidget(lbl_h)
+
+        lbl_d = QLabel(
+            f"O destino <b>{target_display}</b> exige a senha de acesso configurada no host "
+            "(validacao zero-knowledge CPace-X25519 PAKE)."
+        )
+        lbl_d.setWordWrap(True)
+        lbl_d.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        lay.addWidget(lbl_d)
+
+        self.txt_password = QLineEdit()
+        self.txt_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txt_password.setPlaceholderText("Senha de acesso do host")
+        self.txt_password.returnPressed.connect(self.accept)
+        lay.addWidget(self.txt_password)
+
+        self.chk_show = QCheckBox("Mostrar senha")
+        self.chk_show.toggled.connect(
+            lambda show: self.txt_password.setEchoMode(
+                QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+            )
+        )
+        lay.addWidget(self.chk_show)
+
+        self.lbl_error = QLabel("")
+        self.lbl_error.setStyleSheet("font-size: 12px; font-weight: 700; color: #fca5a5;")
+        self.lbl_error.setVisible(False)
+        lay.addWidget(self.lbl_error)
+
+        row = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.clicked.connect(self.reject)
+        row.addWidget(btn_cancel)
+
+        btn_ok = QPushButton("Autenticar e Conectar")
+        btn_ok.setObjectName("goBtn")
+        btn_ok.clicked.connect(self.accept)
+        row.addWidget(btn_ok, stretch=1)
+        lay.addLayout(row)
+
+    def accept(self) -> None:
+        if not self.txt_password.text():
+            self.lbl_error.setText("Informe a senha de acesso do host.")
+            self.lbl_error.setVisible(True)
+            return
+        self.lbl_error.setVisible(False)
+        super().accept()
+
+    def get_password(self) -> str:
+        return self.txt_password.text()

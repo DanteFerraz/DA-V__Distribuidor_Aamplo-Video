@@ -72,6 +72,12 @@ def main():
 
         sys.exit(run_elevated_broker_cli(sys.argv[1:]))
 
+    if "--apply-linux-setup" in sys.argv:
+        from src.dav.kernel.linux_platform import _cli_main as _linux_setup_cli
+
+        filtered = [a for a in sys.argv[1:] if a != "--apply-linux-setup"]
+        sys.exit(_linux_setup_cli(["--apply-host-setup", *filtered]))
+
     _configure_os_realtime_priority()
 
     # Inicialização do Kernel MonoTech v4.0 e Descoberta de Módulos
@@ -93,6 +99,11 @@ def main():
     parser.add_argument("--monitor", type=int, default=1, help="Indice do monitor de origem (0=Mon1, 1=Mon2)")
     parser.add_argument("--pin", type=str, default=None, help="PIN de autenticacao compartilhado")
     parser.add_argument("--self-check", action="store_true", help="Valida inicializacao do binario empacotado e encerra")
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Inicia na bandeja em standby (somente quando acesso nao supervisionado estiver configurado)",
+    )
     parser.add_argument("--uri", type=str, default=None, help="URI de convite direto (ex: dav://connect/415-759)")
     parser.add_argument("uri_pos", nargs="?", default=None, help="URI posicional de convite direto")
     args, _ = parser.parse_known_args()
@@ -101,6 +112,18 @@ def main():
     auto_send_allowed = bool(args.auto_send) and (not getattr(sys, "frozen", False))
     if args.auto_send and getattr(sys, "frozen", False):
         print("[Seguranca] --auto-send e bloqueado em distribuicoes empacotadas para impedir compartilhamento nao assistido.")
+
+    start_in_tray = False
+    if args.tray:
+        try:
+            from src.dav.modules.remote_desktop.unattended_store import UnattendedConfigStore
+            if UnattendedConfigStore().load_unattended_secret() is not None:
+                start_in_tray = True
+            else:
+                print("[Seguranca] --tray ignorado: acesso nao supervisionado nao esta configurado ou ativo.")
+        except Exception as _tray_exc:
+            print(f"[Seguranca] --tray ignorado ({_tray_exc}).")
+            start_in_tray = False
 
     raw_uri = (args.uri or args.uri_pos or "").strip()
     pin_arg = args.pin
@@ -169,16 +192,19 @@ def main():
         monitor_idx=args.monitor,
         custom_pin=pin_arg,
         p2p_uri_mode=p2p_uri_mode,
+        start_in_tray=start_in_tray,
         kernel=kernel_registry,
     )
 
     if args.self_check:
-        from PySide6.QtCore import QTimer
+        from src.ui.qt_compat import QTimer
+        window._force_quit = True
         print("DAV_SELF_CHECK_OK")
         QTimer.singleShot(150, window.close)
         QTimer.singleShot(250, app.quit)
 
-    window.show()
+    if not start_in_tray or args.self_check:
+        window.show()
     sys.exit(app.exec())
 
 

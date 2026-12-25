@@ -103,9 +103,13 @@ jobs:
             --hidden-import src.dav.modules.updater.manifest \
             --hidden-import src.dav.modules.audio.manifest \
             --hidden-import src.dav.modules.remote_desktop.manifest \
+            --hidden-import src.dav.modules.remote_desktop.unattended_store \
+            --hidden-import src.dav.modules.remote_desktop.autostart \
+            --hidden-import src.dav.modules.remote_desktop.function_registry \
+            --hidden-import src.ui.glass.security_ui \
             --hidden-import src.dav.modules.universal_input.manifest \
             --hidden-import PySide6.QtMultimedia \
-            --collect-all sdl2dll \
+            --hidden-import src.dav.kernel.linux_platform \
             --hidden-import cryptography \
             --exclude-module PyQt5 \
             --exclude-module PyQt6 \
@@ -122,6 +126,7 @@ jobs:
           cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$ROOT_DIR/TRADEMARK.md" "$ROOT_DIR/THIRD_PARTY_LICENSES.md" dist/DA-V/
           cp -r "$ROOT_DIR/LICENSES" dist/DA-V/
           cp "$ROOT_DIR/build/libdav_core.so" dist/DA-V/
+          rm -f dist/DA-V/_internal/libstdc++.so.6* dist/DA-V/_internal/libgcc_s.so.1* 2>/dev/null || true
           chmod +x dist/DA-V/DA-V
           ./dist/DA-V/DA-V --self-check
 
@@ -142,6 +147,7 @@ jobs:
             --hidden-import src.ui.glass.qss \
             --hidden-import src.ui.glass.widgets \
             --hidden-import src.ui.glass.installer_shell \
+            --hidden-import src.dav.kernel.linux_platform \
             --exclude-module PyQt5 \
             --exclude-module PyQt6 \
             --exclude-module tkinter \
@@ -234,6 +240,10 @@ jobs:
             --hidden-import src.dav.modules.updater.manifest `
             --hidden-import src.dav.modules.audio.manifest `
             --hidden-import src.dav.modules.remote_desktop.manifest `
+            --hidden-import src.dav.modules.remote_desktop.unattended_store `
+            --hidden-import src.dav.modules.remote_desktop.autostart `
+            --hidden-import src.dav.modules.remote_desktop.function_registry `
+            --hidden-import src.ui.glass.security_ui `
             --hidden-import src.dav.modules.universal_input.manifest `
             --hidden-import PySide6.QtMultimedia `
             --collect-all sdl2dll `

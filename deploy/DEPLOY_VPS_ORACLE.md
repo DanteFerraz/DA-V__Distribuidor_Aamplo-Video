@@ -1,6 +1,6 @@
 # Guia operacional de deploy do Rendezvous Dual-Stack e Relay blindado na Oracle Cloud VPS
 
-Este guia atualiza o microserviço `dav_rendezvous.py` (**v3.3.0**) na instância Linux da Oracle Cloud para habilitar:
+Este guia atualiza o microserviço `dav_rendezvous.py` (**v3.4.0**) na instância Linux da Oracle Cloud para habilitar:
 
 1. **Autenticação estrita de Blind Relay (`DAV_RLY2` + `X-DAV-Relay-Token`)**: impede sequestro de túnel, injeção de pacotes e uso como relay aberto apenas com o PIN.
 2. **Proteção anti-enumeração e anti-sobrescrita**: `409 Conflict` ao tentar registrar PIN já ativo, rate-limit deslizante (`429 Too Many Requests`) após 5 falhas/minuto em `/p2p/resolve`, limites de sessões por IP/globais e `POST /p2p/unregister`.
@@ -26,7 +26,7 @@ ssh -i "<CAMINHO_CHAVE_SSH>" ubuntu@129.148.26.150 '
 '
 ```
 
-A resposta esperada deve conter `"version": "3.3.0"`, `"dualstack": true`, `"http_relay": true` e `"strict_relay_auth": true`.
+A resposta esperada deve conter `"version": "3.4.0"`, `"dualstack": true`, `"http_relay": true`, `"unattended_mode": true` e `"strict_relay_auth": true`.
 
 ### Janela opcional de transição para clientes v5.2.0
 

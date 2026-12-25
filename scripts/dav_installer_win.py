@@ -169,6 +169,15 @@ class DavModernInstaller(DavGlassInstallerDialog):
             )
         )
 
+        self.chk_vigembus = QCheckBox("Verificar/Instalar driver virtual ViGEmBus (Xbox 360 / DS4)")
+        self.chk_vigembus.setChecked(True)
+        lay.addWidget(
+            self._make_option_block(
+                self.chk_vigembus,
+                "Instala o driver offline ViGEmBus (verificado por SHA-256) na mesma autorização UAC do Firewall, se ausente.",
+            )
+        )
+
         lay.addStretch(1)
         return w
 
@@ -197,10 +206,11 @@ class DavModernInstaller(DavGlassInstallerDialog):
 
         self.step_row_bins = GlassInstallStepRow("Extraindo motor e bibliotecas em AppData\\Local\\Programs\\DA-V...")
         self.step_row_fw = GlassInstallStepRow("Configurando regras UDP no Windows Defender Firewall...")
+        self.step_row_vigem = GlassInstallStepRow("Validando driver virtual ViGEmBus (XInput / DualShock 4)...")
         self.step_row_proto = GlassInstallStepRow("Registrando protocolo de convite dav://...")
         self.step_row_lnk = GlassInstallStepRow("Criando atalhos na Área de Trabalho e no Menu Iniciar...")
 
-        for row in (self.step_row_bins, self.step_row_fw, self.step_row_proto, self.step_row_lnk):
+        for row in (self.step_row_bins, self.step_row_fw, self.step_row_vigem, self.step_row_proto, self.step_row_lnk):
             lay.addWidget(row)
 
         lay.addStretch(1)
@@ -408,14 +418,48 @@ class DavModernInstaller(DavGlassInstallerDialog):
                 self.step_row_bins.set_status("warn", "Pacote de aplicação não localizado junto ao instalador.")
         QApplication.processEvents()
 
-        # Etapa 2: Firewall (escopado a redes Privadas e ao executavel DA-V.exe)
+        # Etapa 2: Firewall + ViGEmBus em fluxo unico UAC
+        expected_msi_sha256 = "5abbba8a4a07aaaeb50b4666183b2f243e0e5ad288026d2a9f3595ed237c4b28"
+        vigem_msi: Path | None = None
+        need_vigem_install = False
+        if self.chk_vigembus.isChecked():
+            sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            if (sys_root / "System32" / "drivers" / "ViGEmBus.sys").is_file():
+                self.step_row_vigem.set_status("ok", "Driver ViGEmBus já instalado no sistema.")
+            else:
+                for msi_cand in (
+                    install_dir / "third_party" / "vigem" / "install" / "x64" / "ViGEmBusSetup_x64.msi",
+                    self._get_proj_root() / "third_party" / "vigem" / "install" / "x64" / "ViGEmBusSetup_x64.msi",
+                ):
+                    if msi_cand.is_file():
+                        vigem_msi = msi_cand
+                        break
+                if vigem_msi is None:
+                    self.step_row_vigem.set_status("warn", "MSI offline do ViGEmBus não encontrado no pacote.")
+                else:
+                    import hashlib
+                    import hmac
+
+                    h = hashlib.sha256()
+                    with open(vigem_msi, "rb") as msi_fh:
+                        for chunk in iter(lambda: msi_fh.read(65536), b""):
+                            h.update(chunk)
+                    if hmac.compare_digest(h.hexdigest().lower(), expected_msi_sha256):
+                        need_vigem_install = True
+                        self.step_row_vigem.set_status("running", "Preparando instalação silenciosa ViGEmBus (SHA-256 validado)...")
+                    else:
+                        self.step_row_vigem.set_status("warn", "Checksum SHA-256 do ViGEmBus MSI divergente; instalação bloqueada.")
+        else:
+            self.step_row_vigem.set_status("skipped", "Instalação do ViGEmBus ignorada pelo usuário.")
+
+        fw_needs_uac = False
+        exe_cand = install_dir / "DA-V.exe"
         if self.chk_firewall.isChecked():
             self.progress_bar.setValue(58)
             self.lbl_status.setText("Configurando regras seguras no Windows Defender Firewall...")
             self.step_row_fw.set_status("running", "Aplicando regras UDP privadas vinculadas ao DA-V...")
             QApplication.processEvents()
             try:
-                exe_cand = install_dir / "DA-V.exe"
                 prog_args = [f"program={exe_cand}"] if exe_cand.is_file() else []
                 subprocess.run(
                     ["netsh", "advfirewall", "firewall", "delete", "rule", "name=DA-V Video Streaming"],
@@ -450,28 +494,57 @@ class DavModernInstaller(DavGlassInstallerDialog):
                         "Regras UDP aplicadas em perfil Privado e vinculadas ao DA-V.exe.",
                     )
                 else:
-                    import ctypes
+                    fw_needs_uac = True
+            except Exception as e:
+                self.step_row_fw.set_status("warn", f"Aviso no Firewall: {e}")
+        else:
+            self.step_row_fw.set_status("skipped", "Configuração de Firewall ignorada pelo usuário.")
 
+        if fw_needs_uac or need_vigem_install:
+            try:
+                import ctypes
+
+                ps_parts = []
+                if fw_needs_uac:
                     prog_clause = f' program="{exe_cand}"' if exe_cand.is_file() else ""
-                    fw_cmd = (
+                    ps_parts.append(
                         'netsh advfirewall firewall delete rule name="DA-V Video Streaming" | Out-Null; '
                         'netsh advfirewall firewall delete rule name="DA-V LAN Beacon" | Out-Null; '
                         f'netsh advfirewall firewall add rule name="DA-V Video Streaming" dir=in action=allow protocol=UDP localport=9000-9020,19000-19010 profile=private{prog_clause} | Out-Null; '
                         f'netsh advfirewall firewall add rule name="DA-V LAN Beacon" dir=in action=allow protocol=UDP localport=9005 profile=private remoteip=localsubnet{prog_clause} | Out-Null'
                     )
-                    ctypes.windll.shell32.ShellExecuteW(
-                        None,
-                        "runas",
-                        "powershell.exe",
-                        f'-NoProfile -WindowStyle Hidden -Command "{fw_cmd}"',
-                        None,
-                        0,
+                if need_vigem_install and vigem_msi is not None:
+                    msi_quoted = ('"' + str(vigem_msi) + '"').replace("'", "''")
+                    ps_parts.append(
+                        f"Start-Process -FilePath msiexec.exe -ArgumentList @('/i', '{msi_quoted}', '/qn', '/norestart') -Wait"
                     )
-                    self.step_row_fw.set_status("ok", "Regras UDP privadas solicitadas via Administrador.")
-            except Exception as e:
-                self.step_row_fw.set_status("warn", f"Aviso no Firewall: {e}")
-        else:
-            self.step_row_fw.set_status("skipped", "Configuração de Firewall ignorada pelo usuário.")
+                import base64
+
+                combined_cmd = "; ".join(ps_parts)
+                encoded_cmd = base64.b64encode(combined_cmd.encode("utf-16le")).decode("ascii")
+                ret_uac = ctypes.windll.shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    "powershell.exe",
+                    f"-NoProfile -WindowStyle Hidden -EncodedCommand {encoded_cmd}",
+                    None,
+                    0,
+                )
+                if int(ret_uac) > 32:
+                    if fw_needs_uac:
+                        self.step_row_fw.set_status("ok", "Regras UDP privadas solicitadas via Administrador (UAC único).")
+                    if need_vigem_install:
+                        self.step_row_vigem.set_status("ok", "ViGEmBus instalado na autorização UAC única.")
+                else:
+                    if fw_needs_uac:
+                        self.step_row_fw.set_status("warn", "Autorização UAC para Firewall cancelada.")
+                    if need_vigem_install:
+                        self.step_row_vigem.set_status("warn", "Autorização UAC para ViGEmBus cancelada.")
+            except Exception as exc:
+                if fw_needs_uac:
+                    self.step_row_fw.set_status("warn", f"Aviso UAC Firewall: {exc}")
+                if need_vigem_install:
+                    self.step_row_vigem.set_status("warn", f"Aviso UAC ViGEmBus: {exc}")
         QApplication.processEvents()
 
         target_exe, target_args, work_dir = self._resolve_installed_target()

@@ -489,22 +489,37 @@ class LinuxPipeWireAudioCapturer(BaseAudioCapturer):
         self._last_emit_mono = 0.0
         self._cmd_candidates: list[list[str]] = []
         self._cmd_idx = 0
+        self._respawn_failures = 0
         self._env: dict = {}
+
+    @staticmethod
+    def _has_pulse_socket(env: Optional[dict] = None) -> bool:
+        e = env if env is not None else os.environ
+        if str(e.get("PULSE_SERVER", "")).strip():
+            return True
+        xdg_rt = str(e.get("XDG_RUNTIME_DIR", "")).strip()
+        if xdg_rt and os.path.exists(os.path.join(xdg_rt, "pulse", "native")):
+            return True
+        return False
 
     def _build_candidates(self) -> list[list[str]]:
         cands: list[list[str]] = []
-        if shutil.which("parec"):
-            cands.append([
-                "parec",
+        pw_cands: list[list[str]] = []
+        pa_cands: list[list[str]] = []
+
+        if shutil.which("pw-record"):
+            pw_cands.append([
+                "pw-record",
                 "--raw",
-                "--device=@DEFAULT_MONITOR@",
-                "--format=s16le",
+                "--format=s16",
                 "--rate=48000",
                 "--channels=2",
-                "--latency-msec=10",
+                "-P",
+                '{"stream.capture.sink": true}',
+                "-",
             ])
         if shutil.which("pw-cat"):
-            cands.append([
+            pw_cands.append([
                 "pw-cat",
                 "--record",
                 "--raw",
@@ -513,20 +528,27 @@ class LinuxPipeWireAudioCapturer(BaseAudioCapturer):
                 "--channels=2",
                 "--latency=10ms",
                 "-P",
-                "{ stream.capture.sink=true }",
+                '{"stream.capture.sink": true}',
                 "-",
             ])
-        if shutil.which("pw-record"):
-            cands.append([
-                "pw-record",
+        if shutil.which("parec"):
+            pa_cands.append([
+                "parec",
                 "--raw",
-                "--format=s16",
+                "--device=@DEFAULT_MONITOR@",
+                "--format=s16le",
                 "--rate=48000",
                 "--channels=2",
-                "-P",
-                "{ stream.capture.sink=true }",
-                "-",
+                "--latency-msec=10",
             ])
+
+        # Em ambientes Arch/PipeWire puros sem socket pulse ativo, prioriza pw-record/pw-cat
+        if self._has_pulse_socket(self._env or os.environ):
+            cands.extend(pa_cands)
+            cands.extend(pw_cands)
+        else:
+            cands.extend(pw_cands)
+            cands.extend(pa_cands)
         return cands
 
     def _spawn_current(self) -> bool:
@@ -574,6 +596,7 @@ class LinuxPipeWireAudioCapturer(BaseAudioCapturer):
         self._cmd_idx = 0
         if not self._cmd_candidates:
             return False
+        self._respawn_failures = 0
         if not self._spawn_current():
             return False
         self._running = True
@@ -583,7 +606,14 @@ class LinuxPipeWireAudioCapturer(BaseAudioCapturer):
         if not self._running:
             return None
         if self._proc is None or self._proc.poll() is not None or self._proc.stdout is None:
-            self._cmd_idx = min(self._cmd_idx + 1, max(0, len(self._cmd_candidates) - 1))
+            self._cmd_idx += 1
+            if self._cmd_idx >= len(self._cmd_candidates):
+                self._respawn_failures = getattr(self, "_respawn_failures", 0) + 1
+                self._cmd_idx = 0
+                if self._respawn_failures >= 3:
+                    logger.warning("[Audio] Nenhum monitor PipeWire/Pulse disponivel; mantendo silencio digital.")
+                    self._running = False
+                    return np.zeros((AUDIO_FRAME_SAMPLES, AUDIO_CHANNELS), dtype=np.int16)
             if not self._spawn_current():
                 time.sleep(min(0.010, max(0.001, timeout)))
                 return np.zeros((AUDIO_FRAME_SAMPLES, AUDIO_CHANNELS), dtype=np.int16)

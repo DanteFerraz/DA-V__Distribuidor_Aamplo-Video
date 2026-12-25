@@ -95,9 +95,13 @@ QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" pyinstaller --noconfirm --clean 
     --hidden-import src.dav.modules.updater.manifest \
     --hidden-import src.dav.modules.audio.manifest \
     --hidden-import src.dav.modules.remote_desktop.manifest \
+    --hidden-import src.dav.modules.remote_desktop.unattended_store \
+    --hidden-import src.dav.modules.remote_desktop.autostart \
+    --hidden-import src.dav.modules.remote_desktop.function_registry \
+    --hidden-import src.ui.glass.security_ui \
     --hidden-import src.dav.modules.universal_input.manifest \
     --hidden-import PySide6.QtMultimedia \
-    --collect-all sdl2dll \
+    --hidden-import src.dav.kernel.linux_platform \
     --hidden-import cryptography \
     --exclude-module PyQt5 \
     --exclude-module PyQt6 \
@@ -114,6 +118,8 @@ cp "$ROOT_DIR/installer/dav_icon.png" "$ROOT_DIR/dist/DA-V/"
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$ROOT_DIR/TRADEMARK.md" "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$ROOT_DIR/dist/DA-V/"
 cp -r "$ROOT_DIR/LICENSES" "$ROOT_DIR/dist/DA-V/"
 cp "$ROOT_DIR/build/libdav_core.so" "$ROOT_DIR/dist/DA-V/"
+# Evita colisao GLIBCXX_* entre binarios PyInstaller gerados no Ubuntu e drivers Mesa/PipeWire do Arch Linux
+rm -f "$ROOT_DIR/dist/DA-V/_internal/libstdc++.so.6"* "$ROOT_DIR/dist/DA-V/_internal/libgcc_s.so.1"* 2>/dev/null || true
 chmod +x "$ROOT_DIR/dist/DA-V/DA-V"
 
 echo "Validando binario compilado (--self-check)..."
@@ -136,6 +142,7 @@ QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" pyinstaller --noconfirm --clean 
     --hidden-import src.ui.glass.qss \
     --hidden-import src.ui.glass.widgets \
     --hidden-import src.ui.glass.installer_shell \
+    --hidden-import src.dav.kernel.linux_platform \
     --exclude-module PyQt5 \
     --exclude-module PyQt6 \
     --exclude-module tkinter \
@@ -152,6 +159,9 @@ mkdir -p "$STAGE/build" "$ROOT_DIR/release_assets"
 
 cp -r "$ROOT_DIR/dist/DA-V/"* "$STAGE/"
 cp -r "$ROOT_DIR/src" "$ROOT_DIR/scripts" "$ROOT_DIR/include" "$ROOT_DIR/cmake" "$ROOT_DIR/third_party" "$ROOT_DIR/deploy" "$ROOT_DIR/installer" "$STAGE/"
+if [ -d "$ROOT_DIR/packaging" ]; then
+    cp -r "$ROOT_DIR/packaging" "$STAGE/"
+fi
 cp "$ROOT_DIR/CMakeLists.txt" "$ROOT_DIR/README.md" "$ROOT_DIR/LEIA-ME_LINUX.md" "$ROOT_DIR/CHANGELOG.md" "$ROOT_DIR/VERSION" "$ROOT_DIR/requirements.txt" "$STAGE/"
 if [ -f "$ROOT_DIR/GUIA_RAPIDO_LINUX.md" ]; then
     cp "$ROOT_DIR/GUIA_RAPIDO_LINUX.md" "$STAGE/"

@@ -18,9 +18,9 @@ psutil>=5.9.0
 comtypes>=1.4.0; sys_platform == "win32"
 
 # Universal Gamepad & Multi-Controller Input (DualShock 4, DualSense, Xbox, Generic HID)
-# Nota: Emulacao virtual Windows usa `third_party/vigem/x64/ViGEmClient.dll` pre-compilada via ctypes (zero build no CI)
+# Nota: No Linux utiliza libsdl2/sdl2-compat do sistema operacional (pysdl2-dll e apenas Win/macOS)
 PySDL2>=0.9.16
-pysdl2-dll>=2.30.0
+pysdl2-dll>=2.30.0; sys_platform == "win32" or sys_platform == "darwin"
 
 # Testing
 pytest>=8.0.0

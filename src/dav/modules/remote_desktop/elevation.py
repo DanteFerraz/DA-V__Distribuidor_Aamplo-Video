@@ -36,6 +36,7 @@ import threading
 import time
 from typing import Callable, List, Optional, Tuple
 
+from src.dav.kernel.linux_platform import detect_linux_desktop_env
 from src.dav.kernel.result import ServiceResult
 from src.dav.modules.remote_desktop.injector_base import (
     BaseInputInjector,
@@ -281,6 +282,20 @@ def _resolve_broker_command(port: int, parent_pid: int, token_file: str) -> Tupl
     return exe, args, proj_root
 
 
+def _build_pkexec_command(pkexec_bin: str, exe: str, args: List[str], env: Optional[dict] = None) -> List[str]:
+    """Preserva variaveis seguras da sessao grafica (KDE/Wayland/X11) ao invocar pkexec."""
+    src_env = env if env is not None else os.environ
+    forwarded = []
+    for var in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        val = str(src_env.get(var, "") or "").strip()
+        if val:
+            forwarded.append(f"{var}={val}")
+    if forwarded:
+        env_bin = shutil.which("env") or "/usr/bin/env"
+        return [pkexec_bin, env_bin, *forwarded, exe, *args]
+    return [pkexec_bin, exe, *args]
+
+
 def _default_elevated_launcher(exe: str, args: List[str], cwd: str) -> Tuple[bool, str]:
     """Dispara UAC (`runas`) no Windows ou Polkit (`pkexec`) no Linux."""
     if sys.platform == "win32":
@@ -296,15 +311,35 @@ def _default_elevated_launcher(exe: str, args: List[str], cwd: str) -> Tuple[boo
     pkexec_bin = shutil.which("pkexec")
     if not pkexec_bin:
         return False, "Utilitario Polkit (pkexec) nao encontrado na distribuicao Linux."
+    cmd = _build_pkexec_command(pkexec_bin, exe, args)
     try:
-        subprocess.Popen(
-            [pkexec_bin, exe, *args],
+        proc = subprocess.Popen(
+            cmd,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             close_fds=True,
         )
+        # Detecta falha imediata (ex.: compositor Wayland sem agente Polkit ativo)
+        try:
+            _, err_b = proc.communicate(timeout=0.35)
+            err_txt = (err_b or b"").decode("utf-8", errors="ignore").strip()
+            if proc.returncode not in (0, None):
+                de = detect_linux_desktop_env()
+                if "agent" in err_txt.lower() or "authorization" in err_txt.lower() or not err_txt:
+                    return False, (
+                        f"Falha no Polkit ({err_txt or f'codigo={proc.returncode}'}). "
+                        f"Verifique agente Polkit ({de.polkit_agent_hint}) ou configure a regra udev 1x de /dev/uinput."
+                    )
+                return False, f"Falha no Polkit (pkexec): {err_txt}"
+        except subprocess.TimeoutExpired:
+            # Processo aguardando autorizacao interativa normalmente; fecha stderr pipe local
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
         return True, "Polkit iniciado"
     except Exception as exc:
         return False, f"Falha ao iniciar Polkit (pkexec): {exc}"

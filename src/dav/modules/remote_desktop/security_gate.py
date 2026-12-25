@@ -24,7 +24,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket, WsMsgType
 
@@ -76,6 +76,35 @@ class SecurityAuditLog:
                         pass
         except Exception:
             pass
+
+    @classmethod
+    def read_recent(
+        cls,
+        limit: int = 200,
+        log_path: Optional[Path] = None,
+    ) -> List[Dict[str, Any]]:
+        """Le as entradas mais recentes do log de auditoria JSONL sem expor excecoes de I/O."""
+        target = log_path or cls.default_log_path()
+        max_items = max(1, min(1000, int(limit)))
+        if not target.is_file():
+            return []
+        items: collections.deque = collections.deque(maxlen=max_items)
+        try:
+            with cls._lock:
+                with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                items.append(obj)
+                        except Exception:
+                            continue
+        except Exception:
+            return []
+        return list(items)
 
 
 @dataclass
@@ -256,6 +285,7 @@ class SecurityGate:
                 WsMsgType.GAMEPAD_ROSTER,
                 WsMsgType.GAMEPAD_RUMBLE_ACK,
                 WsMsgType.PLI_REQ,
+                WsMsgType.PEER_BYE,
             ):
                 return True
             if msg_type == WsMsgType.GAMEPAD_RUMBLE:

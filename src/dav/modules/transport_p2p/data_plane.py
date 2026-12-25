@@ -13,6 +13,8 @@ Fonte unica de verdade compartilhada entre `StreamEngineService` e os workers de
 from __future__ import annotations
 
 import collections
+import json
+import socket
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
@@ -22,7 +24,11 @@ from src.dav.modules.transport_p2p.crypto_pake import (
     MAGIC_PAKE_SYN,
     PakeSession,
 )
-from src.dav.modules.transport_p2p.dualstack import effective_mtu_for_ip
+from src.dav.modules.transport_p2p.dualstack import (
+    create_dualstack_udp_socket,
+    effective_mtu_for_ip,
+    sendto_dualstack,
+)
 from src.dav.modules.transport_p2p.fec_engine import (
     AdaptiveFecPolicy,
     FecDecoder,
@@ -51,6 +57,66 @@ from src.dav.modules.transport_p2p.sqp_controller import (
     SqpReceiverTracker,
     SqpSenderController,
 )
+
+
+MAGIC_SALT_REQ = b"DAV_SALT_REQ0"
+MAGIC_SALT_RSP = b"DAV_SALT_RSP0"
+
+
+def build_salt_probe_response(mode: str, host_id: str = "", auth_salt: str = "") -> bytes:
+    """Constroi resposta publica pre-PAKE contendo apenas `mode`, `host_id` e `auth_salt`."""
+    payload = {
+        "mode": "unattended" if str(mode).lower() == "unattended" else "ephemeral",
+        "host_id": str(host_id or ""),
+    }
+    if payload["mode"] == "unattended" and auth_salt:
+        payload["auth_salt"] = str(auth_salt).strip().lower()
+    return MAGIC_SALT_RSP + json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def parse_salt_probe_response(raw_pkt: bytes) -> Optional[Dict[str, str]]:
+    """Decodifica resposta `MAGIC_SALT_RSP` recebida antes do handshake PAKE."""
+    if not raw_pkt or not raw_pkt.startswith(MAGIC_SALT_RSP):
+        return None
+    try:
+        data = json.loads(raw_pkt[len(MAGIC_SALT_RSP) :].decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        return {
+            "mode": str(data.get("mode", "ephemeral")),
+            "host_id": str(data.get("host_id", "")),
+            "auth_salt": str(data.get("auth_salt", "")),
+        }
+    except Exception:
+        return None
+
+
+def query_direct_endpoint_mode(host: str, port: int, timeout_sec: float = 0.8) -> Optional[Dict[str, str]]:
+    """Sonda um Host IPv4/IPv6 direto via UDP (`DAV_SALT_REQ0`) antes do PAKE para saber se requer senha."""
+    try:
+        sock = create_dualstack_udp_socket(bind_port=0)
+    except Exception:
+        return None
+    try:
+        sock.settimeout(max(0.2, float(timeout_sec)))
+        sendto_dualstack(sock, MAGIC_SALT_REQ, str(host).strip(), int(port))
+        deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        while time.monotonic() < deadline:
+            try:
+                raw, _ = sock.recvfrom(2048)
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            parsed = parse_salt_probe_response(raw)
+            if parsed is not None:
+                return parsed
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 class DataPlaneSender:

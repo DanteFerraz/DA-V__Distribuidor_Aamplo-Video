@@ -49,8 +49,12 @@ export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="${HERE}/opt/dav:${PYTHONPATH:-}"
 
 # Detecção automática X11 / Wayland para Qt/PySide6
-if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
-    export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+    if [ -n "${DISPLAY:-}" ]; then
+        export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb;wayland}"
+    else
+        export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+    fi
 else
     export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 fi

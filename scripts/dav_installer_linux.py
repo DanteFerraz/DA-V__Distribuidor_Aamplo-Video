@@ -3,15 +3,17 @@
 # Additional Terms (Section 7): see NOTICE and LICENSE in the repository root.
 # -*- coding: utf-8 -*-
 """
-DA-V — Instalador Grafico Oficial Glassmorphism (Linux x86_64) — v5.0
+DA-V — Instalador Grafico Oficial Glassmorphism (Linux x86_64 / Arch / Debian / Fedora) — v5.4
 Autor: Dante Ferraz (MonoTech)
 
 Unificado sobre `src.ui.glass.installer_shell.DavGlassInstallerDialog`, compartilhando
 o mesmo Design System de vidro translucido, pilulas neon e iconografia vetorial da aplicacao.
+Reduz o atrito de permissoes administrativas para no maximo 1 autorizacao (udev /dev/uinput + firewall).
 """
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+
 
 def _resolve_linux_proj_root() -> Path:
     if getattr(sys, "frozen", False):
@@ -36,6 +39,16 @@ def _resolve_linux_proj_root() -> Path:
 PROJ_ROOT = _resolve_linux_proj_root()
 if str(PROJ_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJ_ROOT))
+
+from src.dav.kernel.linux_platform import (
+    _cli_main as _linux_platform_cli,
+    build_wayland_dependency_hint,
+    check_dav_firewall_ports,
+    detect_linux_desktop_env,
+    detect_linux_distro,
+    inspect_uinput_status,
+)
+from src.dav.modules.remote_desktop.elevation import _build_pkexec_command
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
@@ -55,7 +68,7 @@ from src.ui.glass.installer_shell import (
 
 
 class DavModernLinuxInstaller(DavGlassInstallerDialog):
-    """Instalador Glassmorphism oficial do DA-V v5.0 para Linux (Ubuntu, Debian, Fedora, Arch)."""
+    """Instalador Glassmorphism oficial do DA-V para Linux (Arch, Ubuntu, Debian, Fedora)."""
 
     def __init__(self, parent=None):
         super().__init__(
@@ -63,7 +76,7 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
             platform_edition="Linux Edition",
             step_definitions=[
                 ("Boas-vindas", "Sessão e GPU"),
-                ("Preferências", "Desktop e protocolos"),
+                ("Preferências", "Desktop e permissões"),
                 ("Integração", "Aplicação no Linux"),
                 ("Conclusão", "Pronto para rodar"),
             ],
@@ -80,27 +93,32 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
             self._make_page_header(
                 "Streaming P2P e Área de Trabalho Remota no Linux",
                 "Este assistente configurará o DA-V com captura PipeWire / MIT-SHM, controle remoto "
-                "nativo (Wayland Portal / XTest / Polkit uinput) e integração XDG.",
+                "nativo (Wayland Portal persistente / XTest / /dev/uinput) e integração XDG.",
             )
         )
 
-        session_type = os.environ.get("XDG_SESSION_TYPE", "x11").strip() or "x11"
-        is_wayland = session_type.lower() == "wayland"
+        distro = detect_linux_distro()
+        desktop = detect_linux_desktop_env()
+        is_wayland = desktop.session_type == "wayland"
         has_pw_gst = shutil.which("gst-launch-1.0") is not None
 
+        comp_label = desktop.compositor.upper() if desktop.compositor != "other" else desktop.session_type.upper()
         if is_wayland:
-            sess_sub = (
-                "Wayland nativo pronto: XDG Desktop Portal + PipeWire + RemoteDesktop (60 FPS)."
-                if has_pw_gst
-                else "Wayland detectado. Recomendado instalar: gstreamer1.0-pipewire python3-gi."
-            )
+            if has_pw_gst:
+                sess_sub = (
+                    f"{distro.pretty_name} · {comp_label}: Portal PipeWire + "
+                    "restore_token (autorização única de tela)."
+                )
+            else:
+                hint = build_wayland_dependency_hint(distro, desktop)
+                sess_sub = f"Wayland ({comp_label}) detectado. Instale: {hint}"
         else:
-            sess_sub = "Sessão X11 detectada: captura MIT-SHM sub-2 ms + injeção nativa XTest/uinput."
+            sess_sub = f"{distro.pretty_name}: sessão X11 MIT-SHM sub-2 ms + injeção XTest/uinput."
 
         lay.addWidget(
             GlassDiagnosticStrip(
                 icon_kind="display",
-                title=f"Servidor Gráfico: {session_type.capitalize()}",
+                title=f"Servidor Gráfico: {desktop.session_type.capitalize()} ({comp_label})",
                 subtitle=sess_sub,
                 badge_text="WAYLAND" if is_wayland else "X11 NATIVO",
                 ok=True,
@@ -139,8 +157,8 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
 
         lay.addLayout(
             self._make_page_header(
-                "Opções de Integração no Linux",
-                "Personalize como o DA-V será integrado ao seu ambiente gráfico:",
+                "Opções de Integração e Permissões",
+                "Personalize a integração XDG e reduza solicitações administrativas para no máximo 1x:",
             )
         )
 
@@ -149,7 +167,7 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
         lay.addWidget(
             self._make_option_block(
                 self.chk_menu,
-                "Instala o ícone oficial no tema hicolor e cria lançadores confiáveis no GNOME, KDE e XFCE.",
+                "Instala o ícone oficial no tema hicolor e cria lançadores confiáveis no KDE Plasma, GNOME e XFCE.",
             )
         )
 
@@ -162,14 +180,21 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
             )
         )
 
-        self.chk_ufw = QCheckBox("Liberar portas UDP no firewall UFW (Portas 9000-9020 e 9005)")
-        self.chk_ufw.setChecked(True)
-        lay.addWidget(
-            self._make_option_block(
-                self.chk_ufw,
-                "Configura regras locais para túneis P2P diretos e descoberta automática na sub-rede LAN.",
-            )
+        uinfo = inspect_uinput_status()
+        fw_backend, fw_open, _ = check_dav_firewall_ports()
+        already_ready = bool(uinfo["writable"]) and fw_open
+        fw_label = fw_backend if fw_backend != "none" else "Firewall UDP"
+        self.chk_sys_setup = QCheckBox(
+            f"Configurar /dev/uinput (udev) e liberar {fw_label} (9000-9020, 9005) em autorização única"
         )
+        self.chk_sys_setup.setChecked(True)
+        self.chk_ufw = self.chk_sys_setup
+        hint_sys = (
+            "Sistema já provisionado (0 prompts extras necessários)."
+            if already_ready
+            else "Aplica regra udev 99-dav-uinput (TAG+=uaccess) e portas UDP em uma única janela Polkit (1x)."
+        )
+        lay.addWidget(self._make_option_block(self.chk_sys_setup, hint_sys))
 
         lay.addStretch(1)
         return w
@@ -183,7 +208,7 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
         lay.addLayout(
             self._make_page_header(
                 "Aplicando Integração no Linux",
-                "Instalando binários autossuficientes, ícones XDG e associações de protocolo.",
+                "Instalando binários autossuficientes, ícones XDG, udev uinput e regras de rede.",
             )
         )
 
@@ -200,7 +225,7 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
         self.step_row_bins = GlassInstallStepRow("Instalando binários em ~/.local/share/dav...")
         self.step_row_desk = GlassInstallStepRow("Instalando ícone hicolor e lançador XDG (.desktop)...")
         self.step_row_proto = GlassInstallStepRow("Registrando associação de protocolo dav://...")
-        self.step_row_ufw = GlassInstallStepRow("Verificando regras de portas UDP no UFW...")
+        self.step_row_ufw = GlassInstallStepRow("Verificando /dev/uinput e portas UDP no firewall...")
 
         for row in (self.step_row_bins, self.step_row_desk, self.step_row_proto, self.step_row_ufw):
             lay.addWidget(row)
@@ -211,7 +236,7 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
     def _finish_description_text(self) -> str:
         return (
             "O DA-V foi integrado com sucesso ao seu desktop Linux. O lançador já consta no menu "
-            "de aplicativos e os links dav:// estão prontos para uso."
+            "de aplicativos, os links dav:// estão prontos e as permissões de captura/controle foram minimizadas."
         )
 
     @classmethod
@@ -297,7 +322,6 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
                 subprocess.run(cmd, capture_output=True, check=False, timeout=5)
             except Exception:
                 pass
-
         return versioned_icon if versioned_icon.is_file() else src_png
 
     @staticmethod
@@ -339,6 +363,35 @@ class DavModernLinuxInstaller(DavGlassInstallerDialog):
             if c.is_file():
                 return c
         return None
+
+    def _run_single_system_setup(self, need_uinput: bool, need_firewall: bool, firewall_backend: str) -> tuple[bool, str]:
+        user_name = getpass.getuser()
+        if getattr(sys, "frozen", False):
+            exe = os.path.abspath(sys.executable)
+            args = ["--apply-linux-setup", "--user", user_name]
+        else:
+            exe = sys.executable
+            args = ["-m", "src.dav.kernel.linux_platform", "--apply-host-setup", "--user", user_name]
+        if need_uinput:
+            args.append("--uinput")
+        if need_firewall:
+            args.append("--firewall")
+
+        pkexec_bin = shutil.which("pkexec")
+        if pkexec_bin:
+            cmd = _build_pkexec_command(pkexec_bin, exe, args)
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=90)
+                if res.returncode == 0:
+                    return True, "Permissões /dev/uinput e firewall configuradas em autorização única."
+            except Exception:
+                pass
+
+        if firewall_backend == "firewalld":
+            return False, "Autorize manualmente: sudo firewall-cmd --add-port=9000-9020/udp --add-port=9005/udp --permanent && sudo firewall-cmd --reload"
+        if firewall_backend == "ufw":
+            return False, "Autorize manualmente: sudo ufw allow 9000:9020/udp && sudo ufw allow 9005/udp"
+        return False, "Execute o install_linux.sh para configurar /dev/uinput e firewall."
 
     def _execute_installation(self) -> None:
         proj_root = Path(__file__).resolve().parent.parent if not getattr(sys, "frozen", False) else Path(sys.executable).resolve().parent
@@ -463,29 +516,23 @@ StartupWMClass=dav
             self.step_row_proto.set_status("skipped", "Registro do protocolo dav:// ignorado.")
         QApplication.processEvents()
 
-        if self.chk_ufw.isChecked():
+        if self.chk_sys_setup.isChecked():
             self.progress_bar.setValue(90)
-            self.lbl_status.setText("Configurando regras de firewall UFW...")
-            self.step_row_ufw.set_status("running", "Verificando portas UDP 9000-9020 e 9005...")
+            self.lbl_status.setText("Validando /dev/uinput e firewall do sistema...")
+            self.step_row_ufw.set_status("running", "Verificando permissões persistentes (uinput + UDP)...")
             QApplication.processEvents()
-            try:
-                res1 = subprocess.run(["sudo", "-n", "ufw", "allow", "9000:9020/udp"], capture_output=True)
-                subprocess.run(["sudo", "-n", "ufw", "allow", "19000:19010/udp"], capture_output=True)
-                res3 = subprocess.run(["sudo", "-n", "ufw", "allow", "9005/udp"], capture_output=True)
-                if res1.returncode == 0 and res3.returncode == 0:
-                    self.step_row_ufw.set_status("ok", "Portas UDP 9000-9020, 19000-19010 e 9005 liberadas no UFW.")
-                else:
-                    self.step_row_ufw.set_status(
-                        "ok",
-                        "Caso utilize UFW ativo, execute: sudo ufw allow 9000:9020/udp && sudo ufw allow 9005/udp",
-                    )
-            except Exception:
-                self.step_row_ufw.set_status(
-                    "ok",
-                    "Caso utilize UFW ativo, execute: sudo ufw allow 9000:9020/udp && sudo ufw allow 9005/udp",
-                )
+
+            uinfo = inspect_uinput_status()
+            fw_backend, fw_open, fw_msg = check_dav_firewall_ports()
+            need_uinput = not bool(uinfo["writable"])
+            need_fw = not fw_open
+            if not need_uinput and not need_fw:
+                self.step_row_ufw.set_status("ok", f"/dev/uinput pronto e {fw_msg}")
+            else:
+                ok_setup, msg_setup = self._run_single_system_setup(need_uinput, need_fw, fw_backend)
+                self.step_row_ufw.set_status("ok" if ok_setup else "warn", msg_setup)
         else:
-            self.step_row_ufw.set_status("skipped", "Configuração de firewall ignorada.")
+            self.step_row_ufw.set_status("skipped", "Configuração de /dev/uinput e firewall ignorada.")
         QApplication.processEvents()
 
         self.progress_bar.setValue(100)
@@ -503,6 +550,10 @@ StartupWMClass=dav
 
 
 def main():
+    if "--apply-linux-setup" in sys.argv:
+        filtered = [a for a in sys.argv[1:] if a != "--apply-linux-setup"]
+        sys.exit(_linux_platform_cli(["--apply-host-setup", *filtered]))
+
     app = QApplication(sys.argv)
     from src.ui.glass.qss import apply_glass_app_theme
 

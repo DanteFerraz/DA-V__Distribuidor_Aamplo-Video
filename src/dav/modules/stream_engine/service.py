@@ -44,6 +44,7 @@ from src.dav.kernel.contracts import (
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
     EVENT_PEER_APPROVAL_REQUEST,
+    EVENT_PEER_DISCONNECTED,
     EVENT_REMOTE_CLIPBOARD,
     EVENT_REMOTE_FILE_STATUS,
     EVENT_REMOTE_INPUT_METRICS,
@@ -53,6 +54,7 @@ from src.dav.kernel.contracts import (
     EVENT_STREAM_ROUTE_LOCKED,
     EVENT_STREAM_STATS,
     EVENT_STREAM_STOPPED,
+    EVENT_UNATTENDED_PEER_CONNECTED,
     EVENT_VIDEO_FRAME_RX,
 )
 from src.dav.kernel.event_bus import EventBus
@@ -247,6 +249,11 @@ class StreamEngineService:
         audio_enabled: bool = False,
         input_injector: Optional[Any] = None,
         initial_permissions: Optional[Dict[str, bool]] = None,
+        auth_mode: str = "interactive",
+        host_id: str = "",
+        auth_salt_hex: str = "",
+        unattended_perms: Optional[Dict[str, bool]] = None,
+        standby_capture: bool = False,
     ) -> ServiceResult[Dict[str, Any]]:
         """Inicia uma sessao de transmissao em thread via `SenderWorker`."""
         if self.is_transmitting or self.is_receiving:
@@ -309,8 +316,16 @@ class StreamEngineService:
                 self.bus.publish(EVENT_PEER_APPROVAL_REQUEST, payload)
             elif kind == "security_lockout":
                 self.bus.publish(EVENT_SECURITY_LOCKOUT, payload)
+            elif kind == "unattended_peer_connected":
+                self.bus.publish(EVENT_UNATTENDED_PEER_CONNECTED, payload)
+            elif kind == "peer_disconnected":
+                self.bus.publish(EVENT_PEER_DISCONNECTED, payload)
 
-        eff_perms = initial_permissions if initial_permissions is not None else self._remote_perms.to_dict()
+        eff_perms = (
+            unattended_perms
+            if auth_mode == "unattended" and unattended_perms is not None
+            else (initial_permissions if initial_permissions is not None else self._remote_perms.to_dict())
+        )
         sender = SenderWorker(
             sock=sock,
             capturer=capturer,
@@ -328,6 +343,11 @@ class StreamEngineService:
             input_injector=input_injector,
             initial_permissions=eff_perms,
             on_remote_event=_on_remote_evt,
+            auth_mode=auth_mode,
+            host_id=host_id,
+            auth_salt_hex=auth_salt_hex,
+            unattended_perms=unattended_perms,
+            standby_capture=standby_capture,
         )
         sender.start()
         self._sender = sender
@@ -496,6 +516,10 @@ class StreamEngineService:
         on_log: Optional[Callable] = None,
         audio_enabled: bool = True,
         require_host_approval: bool = False,
+        auth_mode: str = "interactive",
+        host_id: str = "",
+        auth_salt_hex: str = "",
+        unattended_perms: Optional[Dict[str, bool]] = None,
     ) -> bool:
         self._user_sender_stats_callback = on_sender_stats or (lambda *a: None)
         self._user_p2p_event_callback = on_p2p_event
@@ -541,8 +565,12 @@ class StreamEngineService:
                 self._sender_evt_queue,
                 bind_port,
                 audio_enabled,
-                self._remote_perms.to_dict(),
-                require_host_approval,
+                unattended_perms if (auth_mode == "unattended" and unattended_perms is not None) else self._remote_perms.to_dict(),
+                False if auth_mode == "unattended" else require_host_approval,
+                auth_mode,
+                host_id,
+                auth_salt_hex,
+                unattended_perms,
             ),
         )
         self._sender_process.start()
@@ -603,6 +631,10 @@ class StreamEngineService:
                         self.bus.publish(EVENT_PEER_APPROVAL_REQUEST, evt[1])
                     elif evt[0] == "SECURITY_LOCKOUT":
                         self.bus.publish(EVENT_SECURITY_LOCKOUT, evt[1])
+                    elif evt[0] == "UNATTENDED_PEER_CONNECTED":
+                        self.bus.publish(EVENT_UNATTENDED_PEER_CONNECTED, evt[1])
+                    elif evt[0] == "PEER_DISCONNECTED":
+                        self.bus.publish(EVENT_PEER_DISCONNECTED, evt[1])
                     elif evt[0] == "log":
                         if self._user_log_callback:
                             try:

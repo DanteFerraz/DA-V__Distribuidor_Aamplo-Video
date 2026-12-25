@@ -42,6 +42,10 @@ py -3.13 -m PyInstaller --noconfirm --clean --onedir --windowed `
   --hidden-import src.dav.modules.updater.manifest `
   --hidden-import src.dav.modules.audio.manifest `
   --hidden-import src.dav.modules.remote_desktop.manifest `
+  --hidden-import src.dav.modules.remote_desktop.unattended_store `
+  --hidden-import src.dav.modules.remote_desktop.autostart `
+  --hidden-import src.dav.modules.remote_desktop.function_registry `
+  --hidden-import src.ui.glass.security_ui `
   --hidden-import src.dav.modules.universal_input.manifest `
   --hidden-import PySide6.QtMultimedia `
   --collect-all sdl2dll `

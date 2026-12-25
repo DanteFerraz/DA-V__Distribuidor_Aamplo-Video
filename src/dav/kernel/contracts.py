@@ -33,6 +33,8 @@ EVENT_GAMEPAD_RUMBLE_ACK = "input.gamepad_rumble_ack"
 EVENT_CLIENT_KEYBOARD_PROFILE = "input.client_keyboard_profile"
 EVENT_PEER_APPROVAL_REQUEST = "security.peer_approval_request"
 EVENT_SECURITY_LOCKOUT = "security.pake_lockout"
+EVENT_UNATTENDED_PEER_CONNECTED = "remote.unattended_peer_connected"
+EVENT_PEER_DISCONNECTED = "remote.peer_disconnected"
 
 
 @runtime_checkable

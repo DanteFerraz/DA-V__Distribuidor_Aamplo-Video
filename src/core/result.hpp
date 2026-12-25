@@ -3,6 +3,7 @@
 // Additional Terms (Section 7): see NOTICE and LICENSE in the repository root.
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>

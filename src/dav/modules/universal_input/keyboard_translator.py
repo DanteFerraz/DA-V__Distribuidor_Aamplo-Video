@@ -101,9 +101,39 @@ def detect_local_keyboard_profile() -> ClientKeyboardProfileDTO:
         except Exception:
             return ClientKeyboardProfileDTO("pt-BR", "windows", "standard", "0x0")
 
-    layout = "us"
-    variant = "standard"
-    if shutil.which("setxkbmap"):
+    layout = ""
+    variant = ""
+
+    # 1. Sessao Wayland nativa (KDE Plasma 6 kxkbrc, Hyprland, Sway, GNOME)
+    is_wayland = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland")
+    if is_wayland:
+        kxkbrc = os.path.expanduser("~/.config/kxkbrc")
+        if os.path.isfile(kxkbrc):
+            try:
+                with open(kxkbrc, "r", encoding="utf-8", errors="ignore") as fh:
+                    for ln in fh:
+                        if ln.startswith("LayoutList="):
+                            layout = ln.split("=", 1)[1].strip().split(",")[0].strip() or layout
+                        elif ln.startswith("VariantList="):
+                            variant = ln.split("=", 1)[1].strip().split(",")[0].strip() or variant
+            except Exception:
+                pass
+        if not layout and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            try:
+                import json
+                res = subprocess.run(["hyprctl", "devices", "-j"], capture_output=True, text=True, timeout=1.5, check=False)
+                data = json.loads(res.stdout or "{}")
+                for kb in data.get("keyboards", []):
+                    if kb.get("main") and kb.get("active_keymap"):
+                        ak = str(kb["active_keymap"]).lower()
+                        if "brazil" in ak or "portuguese" in ak or "abnt" in ak:
+                            layout, variant = "br", "abnt2"
+                            break
+            except Exception:
+                pass
+
+    # 2. Sessao X11 / XWayland via setxkbmap
+    if not layout and shutil.which("setxkbmap"):
         try:
             res = subprocess.run(
                 ["setxkbmap", "-query"],
@@ -119,7 +149,23 @@ def detect_local_keyboard_profile() -> ClientKeyboardProfileDTO:
                     variant = ln.split(":", 1)[1].strip().split(",")[0] or variant
         except Exception:
             pass
-    elif os.path.isfile("/etc/default/keyboard"):
+
+    # 3. Arch Linux / systemd vconsole.conf e Debian /etc/default/keyboard
+    if not layout and os.path.isfile("/etc/vconsole.conf"):
+        try:
+            with open("/etc/vconsole.conf", "r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    if ln.startswith("KEYMAP="):
+                        km = ln.split("=", 1)[1].strip().strip('"').lower()
+                        if km.startswith("br"):
+                            layout = "br"
+                            variant = "abnt2" if "abnt2" in km else (variant or "standard")
+                        elif km:
+                            layout = km.split("-", 1)[0]
+        except Exception:
+            pass
+
+    if not layout and os.path.isfile("/etc/default/keyboard"):
         try:
             with open("/etc/default/keyboard", "r", encoding="utf-8", errors="ignore") as fh:
                 for ln in fh:
@@ -129,10 +175,19 @@ def detect_local_keyboard_profile() -> ClientKeyboardProfileDTO:
                         variant = ln.split("=", 1)[1].strip().strip('"') or variant
         except Exception:
             pass
-    else:
-        loc = (locale.getdefaultlocale()[0] or os.environ.get("LANG", "")).lower()
+
+    if not layout:
+        loc_lang = ""
+        try:
+            loc_tuple = locale.getlocale()
+            loc_lang = (loc_tuple[0] or "") if loc_tuple else ""
+        except Exception:
+            loc_lang = ""
+        loc = (loc_lang or os.environ.get("LANG", "")).lower()
         if "pt_br" in loc:
             layout, variant = "br", "abnt2"
+        else:
+            layout = "us"
 
     code = "pt-BR" if layout == "br" else layout
     return ClientKeyboardProfileDTO(code, "linux", variant or ("abnt2" if layout == "br" else "standard"), "xkb")

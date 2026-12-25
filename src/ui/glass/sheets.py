@@ -167,6 +167,10 @@ class SettingsSheet(BaseOverlaySheet):
     panic_revoke_requested = Signal()
     open_gamepad_tester_requested = Signal()
     lan_beacon_toggled = Signal(bool)
+    unattended_config_requested = Signal()
+    copy_host_id_requested = Signal()
+    tray_mode_toggled = Signal(bool)
+    autostart_toggled = Signal(bool)
 
     def __init__(
         self,
@@ -510,6 +514,42 @@ class SettingsSheet(BaseOverlaySheet):
 
         lay.addWidget(id_group)
 
+        unattended_group = QGroupBox("Acesso Não Supervisionado e Segundo Plano")
+        unatt_lay = QVBoxLayout(unattended_group)
+        unatt_lay.setSpacing(8)
+
+        self.lbl_unattended_host_id = QLabel("ID Fixo do Host: ---- (Desativado)")
+        self.lbl_unattended_host_id.setStyleSheet("font-weight: 700; color: #cbd5e1;")
+        unatt_lay.addWidget(self.lbl_unattended_host_id)
+
+        self.lbl_unattended_platform = QLabel("Prontidão de ambiente em diagnóstico...")
+        self.lbl_unattended_platform.setWordWrap(True)
+        self.lbl_unattended_platform.setStyleSheet(f"font-size: 11px; color: {T.SHEET_TEXT_DIM};")
+        unatt_lay.addWidget(self.lbl_unattended_platform)
+
+        unatt_btns = QHBoxLayout()
+        unatt_btns.setSpacing(10)
+        self.btn_unattended_config = QPushButton("Configurar / Alterar Senha...")
+        self.btn_unattended_config.setMinimumWidth(0)
+        self.btn_unattended_config.clicked.connect(self.unattended_config_requested.emit)
+        unatt_btns.addWidget(self.btn_unattended_config, stretch=1)
+
+        self.btn_copy_host_id = QPushButton("Copiar ID Fixo")
+        self.btn_copy_host_id.setMinimumWidth(0)
+        self.btn_copy_host_id.clicked.connect(self.copy_host_id_requested.emit)
+        unatt_btns.addWidget(self.btn_copy_host_id)
+        unatt_lay.addLayout(unatt_btns)
+
+        self.chk_background_tray = QCheckBox("Manter DA-V na Bandeja ao fechar janela (Standby 0% GPU)")
+        self.chk_background_tray.toggled.connect(self.tray_mode_toggled.emit)
+        unatt_lay.addWidget(self.chk_background_tray)
+
+        self.chk_autostart_tray = QCheckBox("Iniciar automaticamente na Bandeja com o sistema (--tray)")
+        self.chk_autostart_tray.toggled.connect(self.autostart_toggled.emit)
+        unatt_lay.addWidget(self.chk_autostart_tray)
+
+        lay.addWidget(unattended_group)
+
         tools_group = QGroupBox("Rede, Diagnóstico e Atualizações")
         tools_grid = QGridLayout(tools_group)
         tools_grid.setSpacing(10)
@@ -616,6 +656,44 @@ class SettingsSheet(BaseOverlaySheet):
         else:
             self.btn_sheet_admin.setText("Autorizar Privilégio Admin (UAC / Polkit)")
             self.btn_sheet_admin.setEnabled(True)
+
+    def update_unattended_status(self, status: dict, readiness: dict | None = None) -> None:
+        host_id = str((status or {}).get("host_id") or "----")
+        enabled = bool((status or {}).get("enabled", False))
+        has_pwd = bool((status or {}).get("has_password", False))
+        if enabled and has_pwd:
+            self.lbl_unattended_host_id.setText(f"ID Fixo do Host: {host_id} (Ativo — Senha Protegida)")
+            self.lbl_unattended_host_id.setStyleSheet("font-weight: 700; color: #86efac;")
+        elif has_pwd:
+            self.lbl_unattended_host_id.setText(f"ID Fixo do Host: {host_id} (Pausado — Senha Configurada)")
+            self.lbl_unattended_host_id.setStyleSheet("font-weight: 700; color: #fcd34d;")
+        else:
+            self.lbl_unattended_host_id.setText(f"ID Fixo do Host: {host_id} (Não configurado)")
+            self.lbl_unattended_host_id.setStyleSheet(f"font-weight: 700; color: {T.SHEET_TEXT_DIM};")
+
+        self.chk_background_tray.blockSignals(True)
+        self.chk_background_tray.setChecked(bool((status or {}).get("background_tray", True)))
+        self.chk_background_tray.blockSignals(False)
+
+        self.chk_autostart_tray.blockSignals(True)
+        self.chk_autostart_tray.setChecked(bool((status or {}).get("autostart_tray", False)))
+        self.chk_autostart_tray.blockSignals(False)
+
+        if readiness:
+            if readiness.get("os") == "windows":
+                vigem = str(readiness.get("gamepad_driver") or ("ViGEmBus OK" if readiness.get("gamepad_ready") else "ViGEmBus Pendente"))
+                seal = str((status or {}).get("seal_backend") or readiness.get("secret_store") or "DPAPI")
+                self.lbl_unattended_platform.setText(
+                    f"Windows: {readiness.get('display_backend', 'WGC Direct3D 11')} sob demanda | {vigem} | Cofre: {seal}"
+                )
+            else:
+                distro = str(readiness.get("distro", "linux"))
+                desktop = str(readiness.get("display_backend", "desktop"))
+                uinput = str(readiness.get("gamepad_driver") or ("OK" if readiness.get("gamepad_ready") else "Pendente"))
+                wl_tok = "OK" if readiness.get("wayland_restore_saved") else "Pendente"
+                self.lbl_unattended_platform.setText(
+                    f"Linux ({distro} / {desktop}): {uinput} | Wayland token: {wl_tok}"
+                )
 
 
 class GamepadTesterWidget(QGroupBox):

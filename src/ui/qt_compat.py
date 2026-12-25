@@ -32,6 +32,7 @@ try:
         Slot,
     )
     from PySide6.QtGui import (
+        QAction,
         QBrush,
         QColor,
         QCursor,
@@ -70,7 +71,10 @@ try:
         QSizePolicy,
         QSpinBox,
         QSplitter,
+        QMenu,
         QStackedWidget,
+        QStyle,
+        QSystemTrayIcon,
         QTableWidget,
         QTableWidgetItem,
         QTabWidget,
@@ -106,6 +110,7 @@ except ImportError:
             pyqtSlot as Slot,
         )
         from PyQt6.QtGui import (
+            QAction,
             QBrush,
             QColor,
             QCursor,
@@ -136,6 +141,7 @@ except ImportError:
             QLabel,
             QLineEdit,
             QMainWindow,
+            QMenu,
             QMessageBox,
             QPlainTextEdit,
             QProgressBar,
@@ -145,6 +151,8 @@ except ImportError:
             QSpinBox,
             QSplitter,
             QStackedWidget,
+            QStyle,
+            QSystemTrayIcon,
             QTableWidget,
             QTableWidgetItem,
             QTabWidget,

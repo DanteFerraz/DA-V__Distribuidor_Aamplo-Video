@@ -39,6 +39,7 @@ logger = logging.getLogger("DAV-Rendezvous")
 HTTP_PORT = int(os.environ.get("DAV_HTTP_PORT", 8765))
 STUN_PORT = int(os.environ.get("DAV_STUN_PORT", 8768))
 SESSION_TTL_SEC = int(os.environ.get("DAV_SESSION_TTL", 300))
+UNATTENDED_TTL_SEC = int(os.environ.get("DAV_UNATTENDED_TTL", 900))
 STRICT_RELAY_AUTH_DEFAULT = os.environ.get("DAV_STRICT_RELAY_AUTH", "1").strip() != "0"
 
 MAX_GLOBAL_SESSIONS = 2048
@@ -102,8 +103,14 @@ class SessionRecord:
         sender_nat_type: str = "unknown",
         sender_public_ipv6: Optional[str] = None,
         sender_public_ipv6_port: Optional[int] = None,
+        mode: str = "ephemeral",
+        owner_proof: str = "",
+        auth_salt: str = "",
     ):
         self.pin = pin
+        self.mode = mode if mode in ("ephemeral", "unattended") else "ephemeral"
+        self.owner_proof = owner_proof
+        self.auth_salt = auth_salt
         self.sender_node = sender_node
         self.sender_local_ip = sender_local_ip
         self.sender_local_port = sender_local_port
@@ -305,9 +312,13 @@ class DavRendezvousServer:
 
     def _cleanup_stale_sessions(self):
         now = time.time()
-        expired = [pin for pin, rec in self.sessions.items() if now - rec.last_active > SESSION_TTL_SEC]
-        for pin in expired:
-            logger.info(f"Sessao [pin_id={_pin_log_id(pin)}] expirada apos inatividade ({SESSION_TTL_SEC}s).")
+        expired = []
+        for pin, rec in self.sessions.items():
+            ttl = UNATTENDED_TTL_SEC if rec.mode == "unattended" else SESSION_TTL_SEC
+            if now - rec.last_active > ttl:
+                expired.append((pin, ttl))
+        for pin, ttl in expired:
+            logger.info(f"Sessao [pin_id={_pin_log_id(pin)}] expirada apos inatividade ({ttl}s).")
             del self.sessions[pin]
 
     def _is_resolve_rate_limited(self, ip: str) -> bool:
@@ -655,11 +666,12 @@ class DavRendezvousServer:
                 ):
                     resp_data = {
                         "service": "DAV-Rendezvous",
-                        "version": "3.3.0",
+                        "version": "3.4.0",
                         "status": "online",
                         "dualstack": True,
                         "http_relay": True,
                         "ws_relay": True,
+                        "unattended_mode": True,
                         "strict_relay_auth": self.strict_relay_auth,
                         "uptime_sec": int(time.time() - self.start_time),
                         "active_sessions": len(self.sessions),
@@ -695,8 +707,9 @@ class DavRendezvousServer:
                             writer.write(b": connected\n\n")
                             await writer.drain()
 
-                            sent_idx = 0
-                            t_deadline = time.time() + SESSION_TTL_SEC
+                            sent_idx = max(0, int(query_params.get("since_index", 0) or 0))
+                            eff_ttl = UNATTENDED_TTL_SEC if record.mode == "unattended" else SESSION_TTL_SEC
+                            t_deadline = time.time() + eff_ttl
                             while time.time() < t_deadline and not writer.is_closing():
                                 record.last_active = time.time()
                                 while sent_idx < len(record.paired_receivers):
@@ -744,20 +757,74 @@ class DavRendezvousServer:
                     raw_cands = body_json.get("candidates")
                     candidates = raw_cands[:MAX_CANDIDATES_PER_PEER] if isinstance(raw_cands, list) else []
                     nat_type = str(body_json.get("nat_type", "unknown"))[:32]
+                    mode = str(body_json.get("mode", "ephemeral")).strip().lower()
+                    if mode not in ("ephemeral", "unattended"):
+                        mode = "ephemeral"
+                    owner_proof = str(body_json.get("owner_proof", "")).strip().lower()
+                    auth_salt = str(body_json.get("auth_salt", "")).strip().lower()
 
                     ip_sessions = sum(1 for r in self.sessions.values() if r.owner_ip == eff_client_ip)
+                    existing = self.sessions.get(clean_pin)
+                    can_reuse_unattended = bool(
+                        existing is not None
+                        and existing.mode == "unattended"
+                        and mode == "unattended"
+                        and existing.owner_proof
+                        and owner_proof
+                        and hmac.compare_digest(existing.owner_proof, owner_proof)
+                    )
+
                     if not clean_pin or len(clean_pin) > 16:
                         status_code = 400
                         resp_data = {"error": "PIN obrigatorio ou invalido"}
-                    elif clean_pin in self.sessions:
+                    elif mode == "unattended" and (len(owner_proof) != 64 or len(auth_salt) < 32):
+                        status_code = 400
+                        resp_data = {"error": "Modo unattended exige owner_proof SHA-256 (64 hex) e auth_salt (>= 32 hex)"}
+                    elif existing is not None and not can_reuse_unattended:
                         status_code = 409
                         resp_data = {"error": "PIN ja em uso por outra sessao ativa"}
-                    elif len(self.sessions) >= MAX_GLOBAL_SESSIONS:
+                    elif existing is None and len(self.sessions) >= MAX_GLOBAL_SESSIONS:
                         status_code = 503
                         resp_data = {"error": "Capacidade maxima de sessoes atingida"}
-                    elif ip_sessions >= MAX_SESSIONS_PER_IP:
+                    elif existing is None and ip_sessions >= MAX_SESSIONS_PER_IP:
                         status_code = 429
                         resp_data = {"error": "Limite de sessoes simultaneas por IP excedido"}
+                    elif can_reuse_unattended and existing is not None:
+                        existing.sender_node = node_name
+                        existing.sender_local_ip = local_ip
+                        existing.sender_local_port = local_port
+                        existing.sender_public_ip = effective_pub_ip
+                        existing.sender_public_port = public_port
+                        existing.sender_public_ipv6 = public_ipv6
+                        existing.sender_public_ipv6_port = public_ipv6_port
+                        existing.sender_candidates = candidates
+                        existing.sender_nat_type = nat_type
+                        existing.auth_salt = auth_salt
+                        existing.owner_ip = eff_client_ip
+                        existing.last_active = time.time()
+                        existing.token = secrets.token_hex(16)
+                        existing.paired_receivers.clear()
+                        existing.is_paired = False
+                        logger.info(
+                            f"Host unattended renovado [pin_id={_pin_log_id(clean_pin)}] -> "
+                            f"WAN {effective_pub_ip}:{public_port} ({nat_type})"
+                        )
+                        resp_data = {
+                            "status": "registered",
+                            "pin": raw_pin,
+                            "mode": existing.mode,
+                            "ttl_sec": UNATTENDED_TTL_SEC if existing.mode == "unattended" else SESSION_TTL_SEC,
+                            "token": existing.token,
+                            "relay_token": existing.sender_relay_token,
+                            "session_seed": existing.session_seed,
+                            "your_public_ip": effective_pub_ip,
+                            "stun_port": self.stun_port,
+                            "relay": {
+                                "host": relay_host,
+                                "port": self.stun_port,
+                                "token": existing.sender_relay_token,
+                            },
+                        }
                     else:
                         record = SessionRecord(
                             pin=raw_pin,
@@ -770,16 +837,21 @@ class DavRendezvousServer:
                             sender_nat_type=nat_type,
                             sender_public_ipv6=public_ipv6,
                             sender_public_ipv6_port=public_ipv6_port,
+                            mode=mode,
+                            owner_proof=owner_proof,
+                            auth_salt=auth_salt,
                         )
                         record.owner_ip = eff_client_ip
                         self.sessions[clean_pin] = record
                         logger.info(
-                            f"Transmissor registrado [pin_id={_pin_log_id(clean_pin)}] -> "
+                            f"Transmissor registrado [pin_id={_pin_log_id(clean_pin)}, mode={mode}] -> "
                             f"WAN {effective_pub_ip}:{public_port} ({nat_type})"
                         )
                         resp_data = {
                             "status": "registered",
                             "pin": raw_pin,
+                            "mode": record.mode,
+                            "ttl_sec": UNATTENDED_TTL_SEC if record.mode == "unattended" else SESSION_TTL_SEC,
                             "token": record.token,
                             "relay_token": record.sender_relay_token,
                             "session_seed": record.session_seed,
@@ -791,6 +863,37 @@ class DavRendezvousServer:
                                 "token": record.sender_relay_token,
                             },
                         }
+
+                # ── 3a. Heartbeat continuo para modo Standby / Bandeja (POST /p2p/heartbeat) ──
+                elif method == "POST" and (raw_path == "/p2p/heartbeat" or raw_path.endswith("/heartbeat")):
+                    raw_pin = str(body_json.get("pin", "")).strip()
+                    clean_pin = raw_pin.replace("-", "").replace(" ", "")
+                    token = str(body_json.get("token", ""))
+                    record = self.sessions.get(clean_pin)
+                    if record is None:
+                        status_code = 404
+                        resp_data = {"error": "Sessao nao encontrada"}
+                    elif not hmac.compare_digest(record.token, token):
+                        status_code = 403
+                        resp_data = {"error": "Token invalido"}
+                    else:
+                        record.last_active = time.time()
+                        if body_json.get("local_ip"):
+                            record.sender_local_ip = _clean_ip(str(body_json["local_ip"]))
+                        if body_json.get("local_port"):
+                            record.sender_local_port = int(body_json["local_port"])
+                        if body_json.get("public_ip"):
+                            record.sender_public_ip = _clean_ip(str(body_json["public_ip"]))
+                        if body_json.get("public_port"):
+                            record.sender_public_port = int(body_json["public_port"])
+                        if body_json.get("public_ipv6"):
+                            record.sender_public_ipv6 = _clean_ip(str(body_json["public_ipv6"]))
+                        if body_json.get("public_ipv6_port"):
+                            record.sender_public_ipv6_port = int(body_json["public_ipv6_port"])
+                        if isinstance(body_json.get("candidates"), list):
+                            record.sender_candidates = body_json["candidates"][:MAX_CANDIDATES_PER_PEER]
+                        eff_ttl = UNATTENDED_TTL_SEC if record.mode == "unattended" else SESSION_TTL_SEC
+                        resp_data = {"status": "alive", "ttl_sec": eff_ttl}
 
                 # ── 3b. Encerramento explicito da sessao (POST /p2p/unregister) ──
                 elif method == "POST" and (raw_path == "/p2p/unregister" or raw_path.endswith("/unregister")):
@@ -860,6 +963,7 @@ class DavRendezvousServer:
                             resp_data = {
                                 "status": "paired",
                                 "pin": raw_pin,
+                                "mode": record.mode,
                                 "relay_token": record.receiver_relay_token,
                                 "session_seed": record.session_seed,
                                 "your_public_ip": effective_pub_ip,
@@ -870,6 +974,8 @@ class DavRendezvousServer:
                                     "token": record.receiver_relay_token,
                                 },
                             }
+                            if record.mode == "unattended" and record.auth_salt:
+                                resp_data["auth_salt"] = record.auth_salt
 
                 # ── 5. Polling Fallback do Transmissor (POST /p2p/poll) ──
                 elif method == "POST" and (raw_path == "/p2p/poll" or raw_path.endswith("/poll")):

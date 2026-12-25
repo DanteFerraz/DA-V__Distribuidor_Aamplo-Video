@@ -188,6 +188,15 @@ class ReceiverWorker:
                     self._send_to_sender(dgram)
             except Exception:
                 pass
+        if self._running and self.dp.pake.confirmed:
+            try:
+                bye_frame = self.workspace_agent.channel.send_unreliable(WsMsgType.PEER_BYE, b"bye")
+                bye_dgram = self.dp.build_workspace_datagram(bye_frame)
+                if bye_dgram:
+                    self._send_to_sender(bye_dgram)
+                    self._send_to_sender(bye_dgram)
+            except Exception:
+                pass
         self._running = False
         self._stop_http_relay()
         if self._thread and self._thread.is_alive():
