@@ -371,11 +371,18 @@ def test_rendezvous_v34_unattended_owner_proof_heartbeat_and_since_index():
         )
         assert c_hb_ok == 200 and b_hb["ttl_sec"] == UNATTENDED_TTL_SEC
 
-        # 5. Resolve expoe mode e auth_salt, sem vazar owner_proof
+        # 5. Resolve v5.3 rejeitado em unattended (HTTP 426); v5.4 expoe mode e auth_salt sem vazar owner_proof
+        c_res_legacy, _ = _http_json(
+            f"{base}/p2p/resolve",
+            method="POST",
+            payload={"pin": host_id, "local_ip": "127.0.0.1", "local_port": 19011, "node_name": "Peer-Legacy", "client_version": "5.3.0"},
+        )
+        assert c_res_legacy == 426
+
         c_res1, b_res1 = _http_json(
             f"{base}/p2p/resolve",
             method="POST",
-            payload={"pin": host_id, "local_ip": "127.0.0.1", "local_port": 19011, "node_name": "Peer-A"},
+            payload={"pin": host_id, "local_ip": "127.0.0.1", "local_port": 19011, "node_name": "Peer-A", "client_version": "5.4.0"},
         )
         assert c_res1 == 200
         assert b_res1["mode"] == "unattended"
@@ -394,7 +401,7 @@ def test_rendezvous_v34_unattended_owner_proof_heartbeat_and_since_index():
         c_res2, _ = _http_json(
             f"{base}/p2p/resolve",
             method="POST",
-            payload={"pin": host_id, "local_ip": "127.0.0.1", "local_port": 19012, "node_name": "Peer-B"},
+            payload={"pin": host_id, "local_ip": "127.0.0.1", "local_port": 19012, "node_name": "Peer-B", "client_version": "5.4.0"},
         )
         assert c_res2 == 200
         c_ev2, b_ev2 = _http_json(
@@ -541,8 +548,9 @@ def test_direct_salt_probe_and_e2e_unattended_multi_peer_standby():
         time.sleep(0.25)
         assert cap.starts == 0 and cap.grabs == 0
 
-        # 2. Sonda direta (LAN / IPv6 direto) responde modo unattended + host_id + salt
-        meta = query_direct_endpoint_mode("127.0.0.1", tx_port, timeout_sec=1.0)
+        # 2. Sonda direta autenticada DAV_SALT_REQ1 (sem expected_host_id nao vaza nada!)
+        assert query_direct_endpoint_mode("127.0.0.1", tx_port, timeout_sec=0.3) is None
+        meta = query_direct_endpoint_mode("127.0.0.1", tx_port, timeout_sec=1.0, expected_host_id=host_id)
         assert meta is not None
         assert meta["mode"] == "unattended"
         assert meta["host_id"] == host_id

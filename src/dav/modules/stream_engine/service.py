@@ -254,6 +254,7 @@ class StreamEngineService:
         auth_salt_hex: str = "",
         unattended_perms: Optional[Dict[str, bool]] = None,
         standby_capture: bool = False,
+        routing_pin: str = "",
     ) -> ServiceResult[Dict[str, Any]]:
         """Inicia uma sessao de transmissao em thread via `SenderWorker`."""
         if self.is_transmitting or self.is_receiving:
@@ -348,6 +349,7 @@ class StreamEngineService:
             auth_salt_hex=auth_salt_hex,
             unattended_perms=unattended_perms,
             standby_capture=standby_capture,
+            routing_pin=routing_pin or host_id or pin,
         )
         sender.start()
         self._sender = sender
@@ -520,6 +522,11 @@ class StreamEngineService:
         host_id: str = "",
         auth_salt_hex: str = "",
         unattended_perms: Optional[Dict[str, bool]] = None,
+        routing_pin: str = "",
+        inherited_sock: Optional[socket.socket] = None,
+        initial_packet: Optional[bytes] = None,
+        initial_addr: Optional[Tuple[str, int]] = None,
+        inherited_endpoint_info: Optional[Dict[str, object]] = None,
     ) -> bool:
         self._user_sender_stats_callback = on_sender_stats or (lambda *a: None)
         self._user_p2p_event_callback = on_p2p_event
@@ -571,6 +578,11 @@ class StreamEngineService:
                 host_id,
                 auth_salt_hex,
                 unattended_perms,
+                routing_pin or host_id or pin,
+                inherited_sock,
+                initial_packet,
+                initial_addr,
+                inherited_endpoint_info,
             ),
         )
         self._sender_process.start()
@@ -664,6 +676,64 @@ class StreamEngineService:
         self._sender_endpoint_ready.wait(timeout=timeout)
         return self._sender_endpoint_info
 
+    def promote_passive_socket_to_sender(
+        self,
+        inherited_sock: Optional[socket.socket],
+        pake_pin: str,
+        host_id: str,
+        auth_salt_hex: str,
+        unattended_perms: Optional[Dict[str, bool]] = None,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 60,
+        bitrate_kbps: int = 12000,
+        codec_type: str = "h264_nvenc",
+        monitor_index: int = 0,
+        bind_port: Optional[int] = None,
+        audio_enabled: bool = True,
+        on_sender_stats: Optional[Callable] = None,
+        on_p2p_event: Optional[Callable] = None,
+        on_log: Optional[Callable] = None,
+        initial_packet: Optional[bytes] = None,
+        initial_addr: Optional[Tuple[str, int]] = None,
+        inherited_endpoint_info: Optional[Dict[str, object]] = None,
+    ) -> bool:
+        """Promove socket UDP passivo do PresenceAgent para DAV-Sender-Engine em Zero-Gap."""
+        return self.start_sender(
+            target_ip="",
+            target_port=int(bind_port or 9000),
+            pin=pake_pin,
+            width=width,
+            height=height,
+            fps=fps,
+            bitrate_kbps=bitrate_kbps,
+            on_sender_stats=on_sender_stats,
+            codec_type=codec_type,
+            monitor_index=monitor_index,
+            bind_port=bind_port,
+            on_p2p_event=on_p2p_event,
+            on_log=on_log,
+            audio_enabled=audio_enabled,
+            require_host_approval=False,
+            auth_mode="unattended",
+            host_id=host_id,
+            auth_salt_hex=auth_salt_hex,
+            unattended_perms=unattended_perms,
+            routing_pin=host_id,
+            inherited_sock=inherited_sock,
+            initial_packet=initial_packet,
+            initial_addr=initial_addr,
+            inherited_endpoint_info=inherited_endpoint_info,
+        )
+
+    def notify_peer_bye_by_ip(self, peer_ip: str) -> None:
+        """Propaga evento `peer_bye` do Rendezvous para desconexao imediata do peer."""
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("PEER_BYE_BY_IP", str(peer_ip or "")))
+            except Exception:
+                pass
+
     def pair_sender_peer(
         self,
         peer_info: dict,
@@ -754,6 +824,8 @@ class StreamEngineService:
         relay_info: Optional[dict] = None,
         on_p2p_status: Optional[Callable] = None,
         on_audio_ready: Optional[Callable[[int, int, bytes], None]] = None,
+        routing_pin: str = "",
+        on_peer_bye_http: Optional[Callable[[], None]] = None,
     ) -> bool:
         self._user_frame_callback = on_frame_ready
         self._user_telemetry_callback = on_telemetry
@@ -801,12 +873,18 @@ class StreamEngineService:
         relay_addr: Optional[Tuple[str, int]] = None
         relay_http_url: Optional[str] = None
         relay_token: str = ""
+        relay_proto: int = 3
+        relay_canonical_host: str = ""
         if relay_info and relay_info.get("host") and relay_info.get("port"):
             relay_addr = (str(relay_info["host"]), int(relay_info["port"]))
             if relay_info.get("http_base_url"):
                 relay_http_url = str(relay_info["http_base_url"])
             if relay_info.get("token"):
                 relay_token = str(relay_info["token"]).strip()
+            if relay_info.get("proto"):
+                relay_proto = 3 if int(relay_info["proto"]) >= 3 else 2
+            if relay_info.get("canonical_host"):
+                relay_canonical_host = str(relay_info["canonical_host"]).strip()
 
         def _on_route_locked(ip: str, p: int, mode_tag: str) -> None:
             self._active_route = {"ip": ip, "port": p, "mode": mode_tag}
@@ -872,6 +950,10 @@ class StreamEngineService:
             on_file_status=_on_file_desk,
             on_shell_output=_on_shell_desk,
             on_input_echo=_on_echo_desk,
+            routing_pin=routing_pin or pin,
+            relay_proto=relay_proto,
+            relay_canonical_host=relay_canonical_host,
+            on_peer_bye_http=on_peer_bye_http,
         )
         receiver.set_gamepad_enabled(self._client_gamepad_enabled)
         receiver.start()

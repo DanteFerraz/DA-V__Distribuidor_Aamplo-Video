@@ -254,7 +254,9 @@ def test_crit03_lan_beacon_never_exposes_pin():
         raw = beacon.build_public_payload(magic, include_ts=True)
         obj = json.loads(raw.decode("utf-8"))
         assert "pin" not in obj
-        assert b"654" not in raw and b"321" not in raw
+        obj_no_ts = {k: v for k, v in obj.items() if k != "timestamp"}
+        raw_no_ts = json.dumps(obj_no_ts).encode("utf-8")
+        assert b"654" not in raw_no_ts and b"321" not in raw_no_ts
     assert beacon.find_peer_by_pin("654-321") is None
     beacon.set_enabled(False)
     assert beacon.enabled is False

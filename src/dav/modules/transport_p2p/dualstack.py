@@ -28,7 +28,8 @@ import time
 from typing import List, Optional, Tuple
 
 IPV4_DEFAULT_MTU = 1300
-IPV6_SAFE_MTU = 1180
+IPV6_SAFE_MTU = 1150
+DAV_RELAY_MTU = 1150
 
 _NAT64_CACHE_LOCK = threading.Lock()
 _NAT64_PREFIX_CACHE: Optional[Tuple[Optional[bytes], float]] = None
@@ -217,9 +218,11 @@ def parse_host_port(text: str) -> Tuple[str, Optional[int]]:
     return (canonicalize_ip(s) if is_valid_ip(s) else s), None
 
 
-def effective_mtu_for_ip(ip_str: str) -> int:
-    """Retorna payload MTU seguro (`1180 B` para IPv6 <= `1280 B` RFC 8200; `1300 B` para IPv4)."""
-    return IPV6_SAFE_MTU if is_ipv6_address(ip_str) else IPV4_DEFAULT_MTU
+def effective_mtu_for_ip(ip_str: str, use_relay: bool = False) -> int:
+    """Retorna payload MTU seguro (`1150 B` em Relay ou IPv6 <= `1280 B` RFC 8200; `1300 B` em IPv4 direto)."""
+    if use_relay or is_ipv6_address(ip_str):
+        return DAV_RELAY_MTU
+    return IPV4_DEFAULT_MTU
 
 
 def create_dualstack_udp_socket(

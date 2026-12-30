@@ -36,9 +36,19 @@ import tempfile
 from typing import Any, Dict, Optional, Tuple
 
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 
 from src.dav.modules.remote_desktop.security_gate import SecurityAuditLog, WorkspacePermissions
 
@@ -210,6 +220,39 @@ def _read_machine_binding_bytes() -> bytes:
     return (platform.node() or "dav-linux-host").encode("utf-8")
 
 
+def build_rendezvous_register_message(
+    host_id: str,
+    nonce_hex: str,
+    auth_salt_hex: str = "",
+) -> bytes:
+    """Payload canonico assinado por Ed25519 para provar posse do Host ID sem replay."""
+    clean_id = normalize_host_id(host_id)
+    return (
+        f"DAV-RDV-REG-V1|{clean_id}|{str(nonce_hex).strip().lower()}|{str(auth_salt_hex).strip().lower()}"
+    ).encode("utf-8")
+
+
+def verify_rendezvous_ed25519_signature(
+    pubkey_hex: str,
+    signature_hex: str,
+    host_id: str,
+    nonce_hex: str,
+    auth_salt_hex: str = "",
+) -> bool:
+    """Valida assinatura Ed25519 de registro no Rendezvous em tempo seguro."""
+    try:
+        pub_b = bytes.fromhex(str(pubkey_hex).strip())
+        sig_b = bytes.fromhex(str(signature_hex).strip())
+        if len(pub_b) != 32 or len(sig_b) != 64:
+            return False
+        pub = Ed25519PublicKey.from_public_bytes(pub_b)
+        msg = build_rendezvous_register_message(host_id, nonce_hex, auth_salt_hex)
+        pub.verify(sig_b, msg)
+        return True
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class UnattendedSecretBundle:
     host_id: str
@@ -219,6 +262,17 @@ class UnattendedSecretBundle:
     permissions: WorkspacePermissions
     background_tray: bool
     autostart_tray: bool
+    host_pubkey_hex: str = ""
+    ed25519_priv_bytes: bytes = b""
+
+    def sign_challenge(self, nonce_hex: str, auth_salt_hex: str = "") -> str:
+        """Assina desafio anti-replay do Rendezvous usando a chave privada Ed25519 do host."""
+        if not self.ed25519_priv_bytes or len(self.ed25519_priv_bytes) != 32:
+            return ""
+        priv = Ed25519PrivateKey.from_private_bytes(self.ed25519_priv_bytes)
+        salt_eff = auth_salt_hex if auth_salt_hex else self.auth_salt_hex
+        msg = build_rendezvous_register_message(self.host_id, nonce_hex, salt_eff)
+        return priv.sign(msg).hex()
 
 
 class UnattendedConfigStore:
@@ -343,10 +397,28 @@ class UnattendedConfigStore:
                 except OSError:
                     pass
 
+    def _ensure_ed25519_identity_in_raw(self, raw: Dict[str, Any], host_id: str, force_new: bool = False) -> Tuple[str, bytes]:
+        """Garante par Ed25519 estavel por host_id (preservado em trocas de senha para evitar 409)."""
+        if not force_new and raw.get("host_pubkey_hex") and isinstance(raw.get("sealed_ed25519"), dict):
+            try:
+                priv_b = self._unseal_secret(raw["sealed_ed25519"], host_id)
+                if len(priv_b) == 32:
+                    pub_hex = str(raw["host_pubkey_hex"]).strip().lower()
+                    return pub_hex, priv_b
+            except Exception:
+                pass
+        priv = Ed25519PrivateKey.generate()
+        priv_b = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        raw["host_pubkey_hex"] = pub_hex
+        raw["sealed_ed25519"] = self._seal_secret(priv_b, host_id)
+        return pub_hex, priv_b
+
     def get_public_status(self) -> Dict[str, Any]:
         """Retorna metadados nao sigilosos para exibicao na GUI (sem nunca incluir segredos)."""
         raw = self._read_raw()
         host_id = str(raw.get("host_id") or "")
+        dirty = False
         if not host_id:
             host_id = generate_host_id()
             raw["host_id"] = host_id
@@ -354,6 +426,11 @@ class UnattendedConfigStore:
             raw.setdefault("background_tray", False)
             raw.setdefault("autostart_tray", False)
             raw.setdefault("permissions", sanitize_unattended_permissions().to_dict())
+            dirty = True
+        if not raw.get("host_pubkey_hex") or not raw.get("sealed_ed25519"):
+            self._ensure_ed25519_identity_in_raw(raw, host_id, force_new=False)
+            dirty = True
+        if dirty:
             self._write_raw(raw)
         perms = sanitize_unattended_permissions(raw.get("permissions"))
         return {
@@ -364,6 +441,7 @@ class UnattendedConfigStore:
             "autostart_tray": bool(raw.get("autostart_tray", False)),
             "permissions": perms.to_dict(),
             "seal_backend": str((raw.get("sealed_pake") or {}).get("backend") or "none"),
+            "host_pubkey_hex": str(raw.get("host_pubkey_hex") or ""),
         }
 
     def set_tray_preferences(
@@ -404,6 +482,8 @@ class UnattendedConfigStore:
 
         raw = self._read_raw()
         host_id = format_host_id(str(raw.get("host_id") or generate_host_id()))
+        # Preserva a identidade Ed25519 do host ao trocar a senha (elimina 409 Conflict no Rendezvous)
+        self._ensure_ed25519_identity_in_raw(raw, host_id, force_new=False)
         auth_salt = secrets.token_bytes(16)
         pake_key = derive_unattended_pake_key(new_password, host_id, auth_salt)
         owner_proof = compute_owner_proof(host_id, auth_salt, pake_key)
@@ -453,6 +533,7 @@ class UnattendedConfigStore:
         auth_salt = secrets.token_bytes(16)
         pake_key = derive_unattended_pake_key(current_password, new_id, auth_salt)
         raw["host_id"] = new_id
+        self._ensure_ed25519_identity_in_raw(raw, new_id, force_new=True)
         raw["auth_salt_hex"] = auth_salt.hex()
         raw["owner_proof"] = compute_owner_proof(new_id, auth_salt, pake_key)
         raw["verifier_sha256"] = _compute_local_verifier(pake_key)
@@ -491,6 +572,10 @@ class UnattendedConfigStore:
             pake_bytes = self._unseal_secret(raw["sealed_pake"], host_id)
             if len(pake_bytes) != _SCRYPT_LEN:
                 return None
+            had_ed25519 = bool(raw.get("host_pubkey_hex") and isinstance(raw.get("sealed_ed25519"), dict))
+            pub_hex, ed_priv = self._ensure_ed25519_identity_in_raw(raw, host_id, force_new=False)
+            if not had_ed25519:
+                self._write_raw(raw)
             perms = sanitize_unattended_permissions(raw.get("permissions"))
             return UnattendedSecretBundle(
                 host_id=format_host_id(host_id),
@@ -500,6 +585,8 @@ class UnattendedConfigStore:
                 permissions=perms,
                 background_tray=bool(raw.get("background_tray", False)),
                 autostart_tray=bool(raw.get("autostart_tray", False)),
+                host_pubkey_hex=pub_hex,
+                ed25519_priv_bytes=ed_priv,
             )
         except Exception:
             return None

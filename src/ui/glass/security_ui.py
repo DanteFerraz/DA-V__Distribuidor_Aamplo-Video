@@ -55,6 +55,8 @@ class HostApprovalDialog(QDialog):
         sas_code: str,
         timeout_sec: int = 30,
         parent=None,
+        legacy_peer: bool = False,
+        peer_version: str = "",
     ):
         super().__init__(parent)
         self.decision = self.DECISION_REJECT
@@ -130,6 +132,19 @@ class HostApprovalDialog(QDialog):
             "font-size: 14px; color: #99f6e4; padding-top: 6px; letter-spacing: 1px;"
         )
         c_lay.addWidget(lbl_sas)
+        if legacy_peer:
+            ver_tag = f" ({peer_version})" if peer_version else " (v5.3)"
+            lbl_legacy = QLabel(
+                f"Aviso de compatibilidade: cliente legado{ver_tag} sem protocolo v5.4. "
+                "Confirme o codigo SAS verbalmente antes de aprovar."
+            )
+            lbl_legacy.setWordWrap(True)
+            lbl_legacy.setStyleSheet(
+                "font-size: 11px; font-weight: 700; color: #fcd34d; "
+                "background-color: rgba(180, 83, 9, 0.25); border: 1px solid rgba(251, 191, 36, 0.55); "
+                "border-radius: 6px; padding: 6px 8px;"
+            )
+            c_lay.addWidget(lbl_legacy)
         lbl_hint = QLabel(
             "A sessao inicia sempre em modo Somente Visualizacao. Controle remoto, "
             "arquivos e privilégio Admin permanecem bloqueados ate liberacao manual."

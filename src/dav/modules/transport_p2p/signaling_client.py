@@ -15,10 +15,13 @@ import json
 import logging
 import os
 import socket
+import ssl
 import struct
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -39,14 +42,27 @@ from src.dav.modules.transport_p2p.dualstack import (
     sendto_dualstack,
     synthesize_nat64_ipv6,
 )
+from src.dav.modules.transport_p2p.http_tunnel_relay import _SniHTTPSHandler
 from src.dav.modules.transport_p2p.packetizer import MAGIC_ACK, MAGIC_PLI, MAGIC_SYN
 from src.dav.modules.transport_p2p.stun import parse_stun_response
 
 logger = logging.getLogger("DAV.Transport.Signaling")
 
-DEFAULT_RENDEZVOUS_HOST = os.environ.get("DAV_RENDEZVOUS_HOST", "129.148.26.150")
+DAV_SIGNALING_PROTO_VERSION = "5.4.0"
+DEFAULT_RENDEZVOUS_HOST = os.environ.get("DAV_RENDEZVOUS_HOST", "dav-handshake.mono-tech-sistemas.com.br")
 DEFAULT_RENDEZVOUS_HOST_V6 = os.environ.get("DAV_RENDEZVOUS_HOST_V6", "").strip()
-DEFAULT_HTTP_PORT = int(os.environ.get("DAV_RENDEZVOUS_PORT", 80))
+
+
+def _default_http_port_for_host(host: str) -> int:
+    env_p = os.environ.get("DAV_RENDEZVOUS_PORT", "").strip()
+    if env_p.isdigit():
+        return int(env_p)
+    if str(host or "").strip() in ("127.0.0.1", "localhost", "::1"):
+        return 8765
+    return 443
+
+
+DEFAULT_HTTP_PORT = _default_http_port_for_host(DEFAULT_RENDEZVOUS_HOST)
 DEFAULT_STUN_PORT = int(os.environ.get("DAV_STUN_PORT", 8768))
 
 STUN_MAGIC_COOKIE = 0x2112A442
@@ -448,7 +464,21 @@ class P2PChannelClient:
         self._effective_host_header: Optional[str] = None
         self._registered_pin: Optional[str] = None
         self._registered_token: Optional[str] = None
+        self._ssl_context: Optional[ssl.SSLContext] = None
         self.is_running = False
+
+    @staticmethod
+    def _is_loopback_host(host: str) -> bool:
+        h = str(host or "").strip().lower()
+        return h in ("127.0.0.1", "localhost", "::1")
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            ctx = ssl.create_default_context()
+            if hasattr(ssl, "TLSVersion"):
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._ssl_context = ctx
+        return self._ssl_context
 
     @staticmethod
     def _make_base_url(host: str, port: int) -> str:
@@ -468,7 +498,7 @@ class P2PChannelClient:
         if self.rendezvous_host_v6:
             v6_url = self._make_base_url(self.rendezvous_host_v6, self.http_port)
             if not any(u == v6_url for u, _ in urls):
-                urls.append((v6_url, None))
+                urls.append((v6_url, self.rendezvous_host if not is_ipv6_address(self.rendezvous_host) else None))
         # Se o host primario for literal IPv4, oferece sintese automatica NAT64 (RFC 7050) para hosts IPv6-only
         if not is_ipv6_address(self.rendezvous_host) and self.rendezvous_host not in ("127.0.0.1", "localhost"):
             nat64_ip = synthesize_nat64_ipv6(self.rendezvous_host)
@@ -488,20 +518,117 @@ class P2PChannelClient:
         last_exc: Optional[Exception] = None
         for b_url, host_hdr in self._candidate_base_urls():
             req_headers = dict(headers or {})
+            req_headers.setdefault("X-DAV-Proto-Version", DAV_SIGNALING_PROTO_VERSION)
             if host_hdr and "Host" not in req_headers:
                 req_headers["Host"] = host_hdr
             req = urllib.request.Request(f"{b_url}{path}", data=data, headers=req_headers)
             try:
-                resp = urllib.request.urlopen(req, timeout=timeout)
+                if b_url.lower().startswith("https://"):
+                    ctx = self._get_ssl_context()
+                    sni = host_hdr or (urllib.parse.urlparse(b_url).hostname or self.rendezvous_host)
+                    opener = urllib.request.build_opener(_SniHTTPSHandler(sni_hostname=sni, context=ctx))
+                    resp = opener.open(req, timeout=timeout)
+                else:
+                    resp = urllib.request.urlopen(req, timeout=timeout)
                 self._effective_base_url = b_url
                 self._effective_host_header = host_hdr
                 return resp
+            except urllib.error.HTTPError:
+                # Resposta HTTP valida do servidor (ex.: 403/404/409/426/429) — nao retentar NAT64
+                raise
             except Exception as exc:
                 last_exc = exc
                 continue
         if last_exc is not None:
             raise last_exc
         raise OSError("Nenhum endpoint Rendezvous acessivel.")
+
+    def fetch_challenge(self, pin: str, timeout: float = 3.5) -> Optional[str]:
+        """Obtem nonce descartavel (`GET /p2p/challenge`) para autenticacao Ed25519 do host."""
+        clean_pin = normalize_pin(pin)
+        if not clean_pin:
+            return None
+        try:
+            with self._urlopen_resilient(
+                "/p2p/challenge",
+                headers={"X-DAV-Pin": clean_pin},
+                timeout=timeout,
+            ) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                nonce = str(data.get("nonce") or "").strip().lower()
+                return nonce or None
+        except Exception as exc:
+            logger.debug(f"Falha ao obter challenge Ed25519 ({exc})")
+            return None
+
+    def check_host_availability(self, pin: str, timeout: float = 3.0) -> Dict[str, object]:
+        """
+        Consulta disponibilidade passiva de um host (`POST /p2p/presence`) sem iniciar pareamento,
+        sem acordar o host e sem receber IPs ou tokens de relay.
+        """
+        clean_pin = normalize_pin(pin)
+        if not clean_pin:
+            return {"available": False}
+        try:
+            with self._urlopen_resilient(
+                "/p2p/presence",
+                data=json.dumps(
+                    {"pin": clean_pin, "client_version": DAV_SIGNALING_PROTO_VERSION}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-DAV-Pin": clean_pin},
+                timeout=timeout,
+            ) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    return data
+                return {"available": False}
+        except urllib.error.HTTPError as http_err:
+            if http_err.code == 404:
+                return {"available": False}
+            if http_err.code == 429:
+                return {"available": False, "rate_limited": True}
+            return {"available": False, "error": f"HTTP {http_err.code}"}
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
+
+    def notify_peer_bye(
+        self,
+        pin: str,
+        relay_token: str = "",
+        role: str = "R",
+        session_token: str = "",
+        timeout: float = 0.8,
+    ) -> bool:
+        """Notifica o Rendezvous sobre desconexao do peer (`POST /p2p/peer_bye`) para liberar o host imediatamente."""
+        clean_pin = normalize_pin(pin)
+        if not clean_pin:
+            return False
+        role_s = "S" if str(role).upper().startswith("S") else "R"
+        headers = {
+            "Content-Type": "application/json",
+            "X-DAV-Pin": clean_pin,
+            "X-DAV-Role": role_s,
+        }
+        if relay_token:
+            headers["X-DAV-Relay-Token"] = str(relay_token)
+        if session_token:
+            headers["X-DAV-Session-Token"] = str(session_token)
+        payload = {
+            "pin": clean_pin,
+            "role": role_s,
+            "relay_token": str(relay_token or ""),
+            "token": str(session_token or ""),
+        }
+        try:
+            with self._urlopen_resilient(
+                "/p2p/peer_bye",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                timeout=max(0.25, float(timeout)),
+            ):
+                return True
+        except Exception:
+            return False
 
     @property
     def active_base_url(self) -> str:
@@ -581,8 +708,20 @@ class P2PChannelClient:
         owner_proof: str = "",
         auth_salt: str = "",
         auto_keepalive: bool = False,
+        host_pubkey_hex: str = "",
+        sign_challenge_fn: Optional[Callable[[str, str], str]] = None,
+        client_version: str = DAV_SIGNALING_PROTO_VERSION,
+        on_peer_bye_callback: Optional[Callable[[dict], None]] = None,
     ) -> Optional[dict]:
         self._ensure_local_rendezvous()
+        if (
+            mode == "unattended"
+            and not self._is_loopback_host(self.rendezvous_host)
+            and not self.base_url.lower().startswith("https://")
+            and os.environ.get("DAV_ALLOW_INSECURE_SIGNALING", "0").strip() != "1"
+        ):
+            logger.error("Modo nao supervisionado remoto exige HTTPS/TLS no Rendezvous.")
+            return {"status": "insecure_transport", "error": "Modo nao supervisionado exige HTTPS/TLS."}
         try:
             if endpoint_info is None and bound_sock is not None:
                 endpoint_info = discover_socket_endpoint(bound_sock, self.rendezvous_host, self.stun_port)
@@ -611,6 +750,7 @@ class P2PChannelClient:
             payload_dict: Dict[str, object] = {
                 "pin": clean_pin,
                 "mode": mode if mode in ("ephemeral", "unattended") else "ephemeral",
+                "client_version": str(client_version or DAV_SIGNALING_PROTO_VERSION),
                 "node_name": node_name,
                 "local_ip": loc_ip,
                 "local_port": eff_local_port,
@@ -622,25 +762,38 @@ class P2PChannelClient:
                 payload_dict["owner_proof"] = owner_proof
             if auth_salt:
                 payload_dict["auth_salt"] = auth_salt
+            if host_pubkey_hex and sign_challenge_fn is not None:
+                nonce = self.fetch_challenge(clean_pin)
+                if nonce:
+                    try:
+                        sig_hex = sign_challenge_fn(nonce, auth_salt)
+                        payload_dict["host_pubkey"] = str(host_pubkey_hex).strip().lower()
+                        payload_dict["challenge_nonce"] = nonce
+                        payload_dict["challenge_sig"] = sig_hex
+                    except Exception as sign_err:
+                        logger.warning(f"Falha ao assinar challenge Ed25519: {sign_err}")
             if pub_ip:
                 payload_dict["public_ip"] = pub_ip
             if pub_ipv6:
                 payload_dict["public_ipv6"] = pub_ipv6
                 payload_dict["public_ipv6_port"] = pub_ipv6_port
 
-            import urllib.error
-
             try:
                 with self._urlopen_resilient(
                     "/p2p/register",
                     data=json.dumps(payload_dict).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DAV-Proto-Version": str(client_version or DAV_SIGNALING_PROTO_VERSION),
+                    },
                     timeout=4.0,
                 ) as resp:
                     reg_data = json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as http_err:
                 if http_err.code == 409:
                     return {"status": "conflict", "error": "PIN ja em uso por outra sessao ativa"}
+                if http_err.code == 426:
+                    return {"status": "upgrade_required", "error": "Versao do cliente nao suportada para este modo"}
                 raise
 
             token = reg_data.get("token")
@@ -654,25 +807,35 @@ class P2PChannelClient:
             if isinstance(default_relay, dict):
                 default_relay = dict(default_relay)
                 default_relay.setdefault("http_base_url", self._effective_base_url)
+                default_relay.setdefault("canonical_host", self.rendezvous_host)
                 if reg_data.get("relay_token") and not default_relay.get("token"):
                     default_relay["token"] = reg_data["relay_token"]
+                if reg_data.get("relay_proto") and not default_relay.get("proto"):
+                    default_relay["proto"] = int(reg_data["relay_proto"])
             self.is_running = True
 
-            if on_paired_callback:
+            if on_paired_callback or on_peer_bye_callback:
                 def _sse_or_poll_worker():
                     # Deduplicacao longa (60s) evita loop de 1.2s contra servidores Rendezvous legados
                     dispatched_peers: Dict[Tuple[object, ...], float] = {}
                     poll_since_idx = 0
+                    last_bye_idx = 0
                     server_supports_index = False
                     paired_once = False
 
                     def _maybe_dispatch(raw_peer: dict, relay_obj: object, explicit_idx: Optional[int]) -> None:
                         nonlocal paired_once
+                        if on_paired_callback is None:
+                            return
                         peer = dict(raw_peer)
                         r_copy = dict(relay_obj) if isinstance(relay_obj, dict) else dict(default_relay)
                         r_copy.setdefault("http_base_url", self._effective_base_url)
-                        if isinstance(default_relay, dict) and default_relay.get("token") and not r_copy.get("token"):
-                            r_copy["token"] = default_relay["token"]
+                        r_copy.setdefault("canonical_host", self.rendezvous_host)
+                        if isinstance(default_relay, dict):
+                            if default_relay.get("token") and not r_copy.get("token"):
+                                r_copy["token"] = default_relay["token"]
+                            if default_relay.get("proto") and not r_copy.get("proto"):
+                                r_copy["proto"] = default_relay["proto"]
                         peer["_relay"] = r_copy
                         peer_sig = (
                             canonicalize_ip(str(peer.get("public_ip") or "")),
@@ -682,7 +845,6 @@ class P2PChannelClient:
                             canonicalize_ip(str(peer.get("local_ip") or "")),
                             peer.get("local_port"),
                         )
-                        # Com `peer_index` explicito, cada novo indice e um evento real; sem indice, suprime 60s
                         if explicit_idx is not None:
                             sig_key: Tuple[object, ...] = (peer_sig, explicit_idx)
                             if sig_key in dispatched_peers:
@@ -701,10 +863,16 @@ class P2PChannelClient:
 
                     while self.is_running:
                         try:
-                            sse_path = f"/p2p/events?pin={clean_pin}&token={token}&since_index={poll_since_idx}"
+                            # v5.4+: credenciais nos cabecalhos HTTP (zero PIN/token na query string)
+                            sse_path = f"/p2p/events?since_index={poll_since_idx}&since_bye={last_bye_idx}"
                             with self._urlopen_resilient(
                                 sse_path,
-                                headers={"Accept": "text/event-stream"},
+                                headers={
+                                    "Accept": "text/event-stream",
+                                    "X-DAV-Pin": clean_pin,
+                                    "X-DAV-Session-Token": str(token),
+                                    "X-DAV-Proto-Version": str(client_version or DAV_SIGNALING_PROTO_VERSION),
+                                },
                                 timeout=90,
                             ) as sse_resp:
                                 for raw_line in sse_resp:
@@ -714,7 +882,8 @@ class P2PChannelClient:
                                     if line.startswith("data:"):
                                         try:
                                             evt_data = json.loads(line[5:].strip())
-                                            if evt_data.get("status") == "paired" and isinstance(evt_data.get("peer"), dict):
+                                            st = evt_data.get("status")
+                                            if st == "paired" and isinstance(evt_data.get("peer"), dict):
                                                 exp_idx = evt_data.get("peer_index")
                                                 if exp_idx is not None:
                                                     server_supports_index = True
@@ -726,6 +895,11 @@ class P2PChannelClient:
                                                 else:
                                                     poll_since_idx = max(poll_since_idx, 1)
                                                     _maybe_dispatch(evt_data["peer"], evt_data.get("relay"), None)
+                                            elif st == "peer_bye" and on_peer_bye_callback is not None:
+                                                b_idx = int(evt_data.get("bye_index", last_bye_idx + 1))
+                                                if b_idx > last_bye_idx:
+                                                    last_bye_idx = b_idx
+                                                    on_peer_bye_callback(evt_data)
                                         except Exception:
                                             pass
                         except Exception as sse_err:
@@ -737,7 +911,6 @@ class P2PChannelClient:
                         for _ in range(80):
                             if not self.is_running:
                                 return
-                            # Polling rapido enquanto aguarda 1o par; cadencia suave apos pareado em VPS legado
                             time.sleep(2.5 if (paired_once and not server_supports_index) else 1.2)
                             try:
                                 with self._urlopen_resilient(
@@ -831,25 +1004,25 @@ class P2PChannelClient:
         except Exception:
             return None
 
-    def stop(self):
+    def stop(self, sync_timeout: float = 1.2):
+        """Encerra sinalizacao e executa `/p2p/unregister` sincrono com timeout acotado (evita sessao zumbi)."""
         self.is_running = False
         pin_to_clear = self._registered_pin
         tok_to_clear = self._registered_token
         self._registered_pin = None
         self._registered_token = None
         if pin_to_clear and tok_to_clear:
-            def _bg_unreg():
-                try:
-                    with self._urlopen_resilient(
-                        "/p2p/unregister",
-                        data=json.dumps({"pin": pin_to_clear, "token": tok_to_clear}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        timeout=1.2,
-                    ):
-                        pass
-                except Exception:
+            eff_to = min(1.2, max(0.2, float(sync_timeout)))
+            try:
+                with self._urlopen_resilient(
+                    "/p2p/unregister",
+                    data=json.dumps({"pin": pin_to_clear, "token": tok_to_clear}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    timeout=eff_to,
+                ):
                     pass
-            threading.Thread(target=_bg_unreg, daemon=True, name="P2P-Unreg").start()
+            except Exception:
+                pass
 
     def resolve_receiver_target(
         self,
@@ -858,6 +1031,7 @@ class P2PChannelClient:
         node_name: str = "Host-Receiver",
         bound_sock: Optional[socket.socket] = None,
         endpoint_info: Optional[Dict[str, object]] = None,
+        client_version: str = DAV_SIGNALING_PROTO_VERSION,
     ) -> Optional[dict]:
         self._ensure_local_rendezvous()
         try:
@@ -887,6 +1061,7 @@ class P2PChannelClient:
             clean_pin = normalize_pin(pin)
             payload_dict: Dict[str, object] = {
                 "pin": clean_pin,
+                "client_version": str(client_version or DAV_SIGNALING_PROTO_VERSION),
                 "node_name": node_name,
                 "local_ip": loc_ip,
                 "local_port": eff_local_port,
@@ -900,19 +1075,33 @@ class P2PChannelClient:
                 payload_dict["public_ipv6"] = pub_ipv6
                 payload_dict["public_ipv6_port"] = pub_ipv6_port
 
-            with self._urlopen_resilient(
-                "/p2p/resolve",
-                data=json.dumps(payload_dict).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                timeout=4.0,
-            ) as resp:
-                res_data = json.loads(resp.read().decode("utf-8"))
+            try:
+                with self._urlopen_resilient(
+                    "/p2p/resolve",
+                    data=json.dumps(payload_dict).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DAV-Pin": clean_pin,
+                        "X-DAV-Proto-Version": str(client_version or DAV_SIGNALING_PROTO_VERSION),
+                    },
+                    timeout=4.0,
+                ) as resp:
+                    res_data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 426:
+                    return {"status": "upgrade_required", "error": "Sessao exige DA-V >= 5.4.0"}
+                if http_err.code == 429:
+                    return {"status": "rate_limited", "error": "Muitas tentativas de resolucao de PIN"}
+                raise
 
             if res_data.get("status") == "paired":
                 r_info = dict(res_data.get("relay") or {"host": self.rendezvous_host, "port": self.stun_port})
                 r_info.setdefault("http_base_url", self._effective_base_url)
+                r_info.setdefault("canonical_host", self.rendezvous_host)
                 if res_data.get("relay_token") and not r_info.get("token"):
                     r_info["token"] = res_data["relay_token"]
+                if res_data.get("relay_proto") and not r_info.get("proto"):
+                    r_info["proto"] = int(res_data["relay_proto"])
                 res_data["relay"] = r_info
                 return res_data
 

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from src.dav.kernel.contracts import (
     EVENT_CLIENT_KEYBOARD_PROFILE,
@@ -61,6 +61,7 @@ from src.dav.modules.transport_p2p.dualstack import (
     parse_host_port,
     resolve_host_dualstack,
 )
+from src.dav.modules.transport_p2p.presence_agent import UnattendedPresenceAgent
 from src.dav.modules.transport_p2p.service import TransportService
 from src.dav.modules.transport_p2p.signaling_client import P2PChannelClient
 from src.dav.modules.universal_input.service import UniversalInputService
@@ -145,6 +146,8 @@ class DavMainWindow(QMainWindow):
     security_lockout_signal = Signal(dict)
     unattended_peer_connected_signal = Signal(dict)
     peer_disconnected_signal = Signal(dict)
+    presence_wake_signal = Signal(dict)
+    presence_peer_bye_signal = Signal(dict)
 
     def __init__(
         self,
@@ -222,6 +225,7 @@ class DavMainWindow(QMainWindow):
         self._tray_menu: Optional[QMenu] = None
         self._tray_action_standby: Optional[QAction] = None
         self._unattended_session_active: bool = False
+        self._presence_agent: Optional[UnattendedPresenceAgent] = None
         self.unattended_store = UnattendedConfigStore()
         self.function_registry = FunctionRegistry(
             store=self.unattended_store,
@@ -276,6 +280,8 @@ class DavMainWindow(QMainWindow):
         self.security_lockout_signal.connect(self._on_security_lockout)
         self.unattended_peer_connected_signal.connect(self._on_unattended_peer_connected)
         self.peer_disconnected_signal.connect(self._on_peer_disconnected_event)
+        self.presence_wake_signal.connect(self._on_presence_wake_requested)
+        self.presence_peer_bye_signal.connect(self._on_presence_peer_bye)
         self.tupa_checker.start(lambda snap: self.tupa_metrics_signal.emit(snap))
 
         self.engine.bus.subscribe(EVENT_REMOTE_PERM_CHANGED, lambda p: self.remote_perms_signal.emit(dict(p or {})))
@@ -309,8 +315,14 @@ class DavMainWindow(QMainWindow):
             app = QApplication.instance()
             if app is not None:
                 app.setQuitOnLastWindowClosed(False)
-            QTimer.singleShot(250, self._start_unattended_standby_sender)
+            QTimer.singleShot(250, self._start_passive_unattended_presence)
             QTimer.singleShot(2500, self._ensure_tray_icon)
+        elif (
+            os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1"
+            and self.unattended_store.load_unattended_secret() is not None
+        ):
+            # D1-C: disponibiliza presenca passiva (0% GPU / sem DAV-Sender-Engine) tambem na abertura normal
+            QTimer.singleShot(350, self._start_passive_unattended_presence)
 
         self.updater_service = None
         try:
@@ -820,23 +832,23 @@ class DavMainWindow(QMainWindow):
     def _update_tray_visuals(self):
         status = self.unattended_store.get_public_status()
         host_id = status.get("host_id") or "----"
+        passive_on = bool(self._presence_agent is not None and self._presence_agent.is_running)
         if self._tray_action_standby is not None:
-            if self.is_sending and self._unattended_session_active:
-                self._tray_action_standby.setText("Encerrar Standby Nao Supervisionado")
+            if (self.is_sending and self._unattended_session_active) or passive_on:
+                self._tray_action_standby.setText("Pausar Presenca Nao Supervisionada")
             elif self.is_sending:
                 self._tray_action_standby.setText("Encerrar Transmissao Ativa")
             else:
-                self._tray_action_standby.setText("Ativar Standby Nao Supervisionado")
+                self._tray_action_standby.setText("Ativar Presenca Nao Supervisionada")
         if self._tray_icon is not None:
-            if self.is_sending and self._unattended_session_active:
-                if self._approved_peer_count > 0:
-                    tip = f"DA-V: Transmitindo ({self._approved_peer_count} cliente(s) · ID {host_id})"
-                else:
-                    tip = f"DA-V: Standby 0% GPU · ID Fixo {host_id}"
+            if self.is_sending and self._unattended_session_active and self._approved_peer_count > 0:
+                tip = f"DA-V: Sessao Ativa ({self._approved_peer_count} cliente(s) · ID {host_id})"
+            elif passive_on or (self.is_sending and self._unattended_session_active):
+                tip = f"DA-V: Presenca Passiva (0% GPU) · ID Fixo {host_id}"
             elif self.is_sending:
                 tip = f"DA-V: Transmitindo ao Vivo (PIN {self.my_pin})"
             elif status.get("enabled"):
-                tip = f"DA-V: ID Fixo {host_id} (Standby Desligado)"
+                tip = f"DA-V: ID Fixo {host_id} (Presenca Pausada)"
             else:
                 tip = f"DA-V v{self.version_str}"
             self._tray_icon.setToolTip(tip)
@@ -869,6 +881,8 @@ class DavMainWindow(QMainWindow):
             return False
         status = self.unattended_store.get_public_status()
         if bool(status.get("background_tray", False)):
+            return True
+        if self._presence_agent is not None and self._presence_agent.is_running:
             return True
         return bool(self._unattended_session_active)
 
@@ -989,13 +1003,19 @@ class DavMainWindow(QMainWindow):
                 f"[Acesso Nao Supervisionado] Configuracao salva para ID Fixo {new_st.get('host_id')} "
                 f"({'Ativo' if new_st.get('enabled') else 'Pausado'} | Bandeja: {'Sim' if bg_tray else 'Nao'}).",
             )
-            if enabled and not self.is_sending and not self.is_receiving and bg_tray:
-                self._start_unattended_standby_sender()
-            elif self._tray_icon is not None and bg_tray:
+            # D1-B: recarga/re-registro obrigatorio em qualquer alteracao (Bandeja ou Janela Principal),
+            # derrubando sessoes nao supervisionadas antigas caso a senha ou estado tenha mudado.
+            if self.is_sending and self._unattended_session_active:
+                self._stop_active_unattended_engine_only()
+            if enabled:
+                self._start_passive_unattended_presence(force_reload=True)
+            else:
+                self._stop_passive_unattended_presence()
+            if self._tray_icon is not None and bg_tray:
                 try:
                     self._tray_icon.showMessage(
-                        "Acesso Nao Supervisionado Salvo",
-                        f"ID Fixo {new_st.get('host_id')} configurado. Fechar a janela mantera o DA-V na bandeja.",
+                        "Acesso Nao Supervisionado Atualizado",
+                        f"ID Fixo {new_st.get('host_id')} salvo e sincronizado ({'Presenca Passiva ativa' if enabled else 'Pausado'}).",
                         QSystemTrayIcon.MessageIcon.Information,
                         2500,
                     )
@@ -1017,33 +1037,166 @@ class DavMainWindow(QMainWindow):
     def _toggle_tray_standby(self):
         if self.is_sending:
             self._toggle_sender()
+            if self._presence_agent is not None:
+                self._stop_passive_unattended_presence()
             return
-        if not self._start_unattended_standby_sender():
+        if self._presence_agent is not None and self._presence_agent.is_running:
+            self._stop_passive_unattended_presence()
+            self._append_log("INFO", "[Presenca Passiva] Acesso nao supervisionado pausado pela bandeja.")
+            self._update_tray_visuals()
+            return
+        if not self._start_passive_unattended_presence():
             self._restore_from_tray()
             self._open_unattended_config_dialog()
 
-    def _start_unattended_standby_sender(self) -> bool:
-        secret = self.unattended_store.load_unattended_secret()
-        if secret is None:
+    def _stop_active_unattended_engine_only(self) -> None:
+        """Encerra apenas o subprocesso DAV-Sender-Engine ativo sem derrubar o PresenceAgent."""
+        self._sender_session_epoch += 1
+        self._active_peer_endpoint = None
+        if self._active_p2p_client:
+            self._active_p2p_client.stop()
+            self._active_p2p_client = None
+        self.engine.stop()
+        self.is_sending = False
+        self._unattended_session_active = False
+        self._approved_peer_count = 0
+        self._approved_peer_label = ""
+        self.settings_sheet.set_sending_state(False)
+        self.page_sender.set_sending_state(False)
+        self.nav_pill.set_live(False)
+        self.beacon_service.update_status(False)
+        self._sync_overlay_controls_state()
+        self._sync_host_banner()
+        self._update_tray_visuals()
+
+    def _start_passive_unattended_presence(
+        self,
+        secret: Optional[UnattendedSecretBundle] = None,
+        force_reload: bool = False,
+    ) -> bool:
+        """
+        Ativa presenca passiva leve (socket UDP em select 250 ms + registro Ed25519 TLS):
+        - Zero subprocesso DAV-Sender-Engine e zero TELEMETRY-TX em repouso;
+        - Nao acende AO VIVO nem estabelece sessao automaticamente.
+        """
+        bundle = secret or self.unattended_store.load_unattended_secret()
+        if bundle is None:
+            self._stop_passive_unattended_presence()
             self._append_log(
                 "WARN",
-                "[Acesso Nao Supervisionado] Credencial nao configurada ou desativada; standby nao iniciado.",
+                "[Presenca Passiva] Credencial nao configurada ou desativada.",
             )
             return False
-        if self.is_receiving:
-            self._toggle_receiver()
-        if self.is_sending:
-            if self._unattended_session_active:
-                return True
-            self._toggle_sender()
-        ok = self._launch_sender_session(unattended_secret=secret)
-        if ok and not self.isVisible():
+
+        if self._presence_agent is not None and self._presence_agent.is_running:
+            if force_reload:
+                self._presence_agent.resume_socket_ownership()
+                self._presence_agent.reload(bundle, sync=True)
+            self._update_tray_visuals()
+            return True
+
+        def _on_presence_reg(reg_info: dict):
+            ep = reg_info.get("endpoint_info") or {}
+            pub_v6 = ep.get("public_ipv6")
+            if pub_v6:
+                self._sender_global_ipv6 = str(pub_v6)
+                self._sender_global_ipv6_port = int(ep.get("public_ipv6_port") or self.default_port)
+                QTimer.singleShot(
+                    0,
+                    lambda v6=str(pub_v6): self.page_sender.set_ipv6_direct_available(True, v6),
+                )
+
+        agent = UnattendedPresenceAgent(
+            secret_bundle=bundle,
+            bind_port=self.default_port,
+            node_name=self.hostname,
+            on_wake_requested=lambda info: self.presence_wake_signal.emit(info),
+            on_peer_bye=lambda info: self.presence_peer_bye_signal.emit(info),
+            on_log=lambda lvl, msg: self.bridge.log_message.emit(lvl, msg),
+            on_registered=_on_presence_reg,
+            enable_rendezvous=(os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1"),
+        )
+        ok = agent.start(register_async=not force_reload)
+        if not ok:
+            return False
+        self._presence_agent = agent
+        if agent.bound_port != self.beacon_service.stream_port:
+            self.beacon_service.stream_port = agent.bound_port
+        if not self.isVisible():
             self._ensure_tray_icon()
             app = QApplication.instance()
             if app is not None:
                 app.setQuitOnLastWindowClosed(False)
         self._update_tray_visuals()
-        return ok
+        return True
+
+    def _stop_passive_unattended_presence(self) -> None:
+        agent = self._presence_agent
+        self._presence_agent = None
+        if agent is not None:
+            try:
+                agent.stop(sync_timeout=1.2)
+            except Exception:
+                pass
+        self._update_tray_visuals()
+
+    @Slot(dict)
+    def _on_presence_wake_requested(self, info: dict) -> None:
+        if self._is_closing:
+            return
+        peer_info = info.get("peer_info")
+        relay_info = info.get("relay_info")
+        my_pub_ip = info.get("my_public_ip")
+
+        if self.is_sending and self._unattended_session_active:
+            if isinstance(peer_info, dict) and peer_info:
+                self._append_log(
+                    "INFO",
+                    f"[Acesso Nao Supervisionado] Novo peer '{peer_info.get('node_name', 'Remoto')}' solicitou entrada na sessao ativa.",
+                )
+                self.engine.pair_sender_peer(
+                    peer_info=peer_info,
+                    my_public_ip=str(my_pub_ip) if my_pub_ip else None,
+                    relay_info=relay_info if isinstance(relay_info, dict) else None,
+                )
+            return
+
+        secret = self.unattended_store.load_unattended_secret()
+        if secret is None:
+            if self._presence_agent is not None:
+                self._presence_agent.resume_socket_ownership()
+            return
+
+        self._append_log(
+            "INFO",
+            f"[Presenca Passiva] Solicitacao de autenticacao recebida ({info.get('trigger', 'p2p')}). "
+            "Iniciando DAV-Sender-Engine sob demanda (Zero-Gap)...",
+        )
+        ok = self._launch_sender_session(
+            unattended_secret=secret,
+            inherited_sock=info.get("sock"),
+            initial_packet=info.get("initial_packet"),
+            initial_addr=info.get("initial_addr"),
+            inherited_endpoint_info=info.get("endpoint_info"),
+            initial_peer_info=peer_info if isinstance(peer_info, dict) else None,
+            initial_relay_info=relay_info if isinstance(relay_info, dict) else None,
+            initial_my_pub_ip=str(my_pub_ip) if my_pub_ip else None,
+            skip_rendezvous_register=True,
+        )
+        if not ok and self._presence_agent is not None:
+            self._presence_agent.resume_socket_ownership()
+
+    @Slot(dict)
+    def _on_presence_peer_bye(self, evt: dict) -> None:
+        if self._is_closing:
+            return
+        if self.is_sending and self._unattended_session_active:
+            peer_ip = str(evt.get("peer_ip") or "")
+            self.engine.notify_peer_bye_by_ip(peer_ip)
+
+    def _start_unattended_standby_sender(self) -> bool:
+        """Mantido por retrocompatibilidade: ativa a presenca passiva leve sem subprocesso ocioso."""
+        return self._start_passive_unattended_presence()
 
     def _prompt_unattended_password(self, target_display: str) -> Optional[str]:
         dlg = UnattendedPasswordPromptDialog(target_display, parent=self)
@@ -1080,6 +1233,15 @@ class DavMainWindow(QMainWindow):
         if self._approved_peer_count == 0:
             self._approved_peer_label = ""
             if self._unattended_session_active:
+                if self._presence_agent is not None and self._presence_agent.is_running:
+                    # Retorno Zero-Gap ao PresenceAgent passivo (0% GPU / sem DAV-Sender-Engine)
+                    self._stop_active_unattended_engine_only()
+                    self._presence_agent.resume_socket_ownership()
+                    self._append_log(
+                        "INFO",
+                        f"[P2P] Ultimo cliente desconectado ({reason}). Retornando a presenca passiva (0% GPU).",
+                    )
+                    return
                 host_id = str(self.unattended_store.get_public_status().get("host_id") or "")
                 details = f"Standby 0% GPU · ID Fixo {host_id} (Aguardando)"
                 self.settings_sheet.set_sending_state(True, details)
@@ -1113,6 +1275,8 @@ class DavMainWindow(QMainWindow):
             sas_code=sas_code,
             timeout_sec=30,
             parent=self,
+            legacy_peer=bool(info.get("legacy_peer", False)),
+            peer_version=str(info.get("client_version") or ""),
         )
         dlg.exec()
         if dlg.decision == HostApprovalDialog.DECISION_APPROVE:
@@ -1781,10 +1945,13 @@ class DavMainWindow(QMainWindow):
         relay_info = None
         eff_bind_port = port
         auth_pin = pin
+        routing_pin_rx = clean_pin
+        p2p_for_bye: Optional[P2PChannelClient] = None
 
         if not target_ip:
             self._append_log("INFO", f"[P2P] Alocando socket UDP e consultando STUN RFC 5389 para o PIN '{pin}'...")
             p2p = P2PChannelClient()
+            p2p_for_bye = p2p
             recv_ep = self.engine.prepare_receiver_socket(
                 port, rendezvous_host=p2p.rendezvous_host, stun_port=p2p.stun_port
             )
@@ -1797,6 +1964,19 @@ class DavMainWindow(QMainWindow):
                 node_name=self.hostname,
                 endpoint_info=recv_ep,
             )
+
+            if res and res.get("status") == "upgrade_required":
+                self.engine._close_prepared_recv_sock()
+                msg = "Este host exige DA-V versao 5.4.0 ou superior."
+                self._append_log("WARN", f"[P2P] {msg}")
+                self._fail_receiver(msg)
+                return
+            if res and res.get("status") == "rate_limited":
+                self.engine._close_prepared_recv_sock()
+                msg = "Muitas tentativas de resolucao de PIN. Aguarde antes de tentar novamente."
+                self._append_log("WARN", f"[P2P] {msg}")
+                self._fail_receiver(msg)
+                return
 
             if res and res.get("status") == "paired":
                 peer_info = res["peer"]
@@ -1830,7 +2010,12 @@ class DavMainWindow(QMainWindow):
                     peer_target_ip = local_peer["ip"]
                     peer_target_port = int(local_peer.get("port", port))
                     target_peer = (peer_target_ip, peer_target_port)
-                    meta = query_direct_endpoint_mode(peer_target_ip, peer_target_port, timeout_sec=0.45)
+                    meta = query_direct_endpoint_mode(
+                        peer_target_ip,
+                        peer_target_port,
+                        timeout_sec=0.45,
+                        expected_host_id=clean_pin,
+                    )
                     if meta and meta.get("mode") == "unattended" and meta.get("auth_salt"):
                         host_id_meta = meta.get("host_id") or clean_pin
                         pwd = self._prompt_unattended_password(format_endpoint_display(peer_target_ip, peer_target_port))
@@ -1857,7 +2042,12 @@ class DavMainWindow(QMainWindow):
                     self._fail_receiver(msg)
                     return
         else:
-            meta = query_direct_endpoint_mode(target_ip, port, timeout_sec=0.45)
+            meta = query_direct_endpoint_mode(
+                target_ip,
+                port,
+                timeout_sec=0.45,
+                expected_host_id=clean_pin,
+            )
             if meta and meta.get("mode") == "unattended" and meta.get("auth_salt"):
                 target_host_id = meta.get("host_id") or clean_pin
                 if target_host_id:
@@ -1903,6 +2093,11 @@ class DavMainWindow(QMainWindow):
             self.audio_player.set_muted(True)
         self.audio_player.start()
 
+        def _on_peer_bye_http_cb():
+            if p2p_for_bye is not None and routing_pin_rx:
+                r_tok = str((relay_info or {}).get("token") or "")
+                p2p_for_bye.notify_peer_bye(routing_pin_rx, relay_token=r_tok, role="R", timeout=0.6)
+
         success = self.engine.start_receiver(
             eff_bind_port,
             auth_pin,
@@ -1914,6 +2109,8 @@ class DavMainWindow(QMainWindow):
             relay_info=relay_info,
             on_p2p_status=_on_rx_p2p_status,
             on_audio_ready=_on_audio_pkt,
+            routing_pin=routing_pin_rx,
+            on_peer_bye_http=_on_peer_bye_http_cb,
         )
         if success:
             self.is_receiving = True
@@ -1965,11 +2162,26 @@ class DavMainWindow(QMainWindow):
 
         self._launch_sender_session(unattended_secret=None)
 
-    def _launch_sender_session(self, unattended_secret: Optional[UnattendedSecretBundle] = None) -> bool:
+    def _launch_sender_session(
+        self,
+        unattended_secret: Optional[UnattendedSecretBundle] = None,
+        inherited_sock: Optional[object] = None,
+        initial_packet: Optional[bytes] = None,
+        initial_addr: Optional[Tuple[str, int]] = None,
+        inherited_endpoint_info: Optional[Dict[str, object]] = None,
+        initial_peer_info: Optional[dict] = None,
+        initial_relay_info: Optional[dict] = None,
+        initial_my_pub_ip: Optional[str] = None,
+        skip_rendezvous_register: bool = False,
+    ) -> bool:
         if self.is_receiving:
             self._toggle_receiver()
 
         is_unattended = unattended_secret is not None
+        if not is_unattended and self._presence_agent is not None and self._presence_agent.is_running:
+            # Libera a porta 9000 caso o usuario inicie compartilhamento efemero manual
+            self._stop_passive_unattended_presence()
+
         if is_unattended and unattended_secret is not None:
             target_ip = ""
             target_port = self.default_port
@@ -2053,6 +2265,11 @@ class DavMainWindow(QMainWindow):
             host_id=unattended_secret.host_id if (is_unattended and unattended_secret is not None) else "",
             auth_salt_hex=unattended_secret.auth_salt_hex if (is_unattended and unattended_secret is not None) else "",
             unattended_perms=unattended_perms_dict,
+            routing_pin=reg_pin,
+            inherited_sock=inherited_sock,  # type: ignore[arg-type]
+            initial_packet=initial_packet,
+            initial_addr=initial_addr,
+            inherited_endpoint_info=inherited_endpoint_info,
         )
         if not success:
             err = f"Falha ao iniciar o Transmissor ({target_ip}:{target_port})."
@@ -2096,6 +2313,16 @@ class DavMainWindow(QMainWindow):
             else (f"{target_ip}:{target_port}" if target_ip else "Modo P2P Universal (PIN protegido)")
         )
         self._append_log("INFO", f"Transmissor iniciado ({dest_str}).")
+
+        if initial_peer_info:
+            self.engine.pair_sender_peer(
+                peer_info=initial_peer_info,
+                my_public_ip=initial_my_pub_ip,
+                relay_info=initial_relay_info or initial_peer_info.get("_relay"),
+            )
+
+        if skip_rendezvous_register:
+            return True
 
         def _bg_register_sender():
             def _emit_log(level: str, msg: str):
@@ -2147,6 +2374,13 @@ class DavMainWindow(QMainWindow):
                     owner_proof=unattended_secret.owner_proof if (is_unattended and unattended_secret is not None) else "",
                     auth_salt=unattended_secret.auth_salt_hex if (is_unattended and unattended_secret is not None) else "",
                     auto_keepalive=is_unattended,
+                    host_pubkey_hex=unattended_secret.host_pubkey_hex if (is_unattended and unattended_secret is not None) else "",
+                    sign_challenge_fn=(
+                        unattended_secret.sign_challenge
+                        if (is_unattended and unattended_secret is not None and unattended_secret.ed25519_priv_bytes)
+                        else None
+                    ),
+                    on_peer_bye_callback=lambda evt: self.presence_peer_bye_signal.emit(dict(evt or {})),
                 )
                 if self._is_closing or not self.is_sending or session_epoch != self._sender_session_epoch:
                     p2p.stop()
@@ -2316,11 +2550,13 @@ class DavMainWindow(QMainWindow):
             self._last_tx_log_frames = frames
             self._tx_mbps_sum = 0.0
             self._tx_mbps_samples = 0
-            self._append_log(
-                "TELEMETRY-TX",
-                f"Envio: {smooth_fps:.1f} FPS | {avg_mbps:.2f} Mbps | {frame_kb} KB/quadro | "
-                f"Quadros: {frames} | Pacotes: {packets}",
-            )
+            # D1-D: silencia spam TELEMETRY-TX em repouso (0.0 FPS / 0 quadros)
+            if frames > 0 or d_frames > 0:
+                self._append_log(
+                    "TELEMETRY-TX",
+                    f"Envio: {smooth_fps:.1f} FPS | {avg_mbps:.2f} Mbps | {frame_kb} KB/quadro | "
+                    f"Quadros: {frames} | Pacotes: {packets}",
+                )
 
     @Slot(object)
     def _on_tupa_metrics_updated(self, snap: TupaMetricsSnapshot):
@@ -2332,16 +2568,24 @@ class DavMainWindow(QMainWindow):
         self.stats_sheet.set_peer_count(len(peers))
 
     def _quick_connect_peer(self, ip: str, port: int):
+        # D1-D: nunca estabelece conexao automaticamente ao detectar/selecionar host conhecido;
+        # preenche o destino e exige confirmacao explicita com chave de acesso pelo usuario.
         if self.is_sending:
             self._toggle_sender()
         if self.is_receiving:
             self._toggle_receiver()
+        ep_disp = format_endpoint_display(ip, int(port))
         self.settings_sheet.set_target(ip, port)
-        self.page_viewer_idle.set_access_key(format_endpoint_display(ip, int(port)))
+        self.page_viewer_idle.set_access_key(ep_disp)
         self._set_mode("viewer")
         self._close_sheets()
-        self._append_log("INFO", f"Conectando diretamente a {format_endpoint_display(ip, int(port))} na rede local...")
-        QTimer.singleShot(150, self._toggle_receiver)
+        self.page_viewer_idle.set_status(
+            f"Host {ep_disp} selecionado — informe o PIN ou ID Fixo/senha e clique em Conectar."
+        )
+        self._append_log(
+            "INFO",
+            f"Host {ep_disp} selecionado para conexao manual (requer chave de acesso).",
+        )
 
     def _manual_refresh_peers(self):
         self._append_log("INFO", "Executando varredura ativa na sub-rede local (Beacon UDP 9005)...")
@@ -2460,20 +2704,24 @@ class DavMainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._should_minimize_to_tray_on_close():
+            # D1-D: encerra obrigatoriamente qualquer sessao receptora (enviando 3x PEER_BYE + HTTP peer_bye)
+            # antes de ocultar a janela na bandeja do sistema.
+            if self.is_receiving:
+                self._toggle_receiver()
             app = QApplication.instance()
             if app is not None:
                 app.setQuitOnLastWindowClosed(False)
             event.ignore()
             self.hide()
             if not self.is_sending and self.unattended_store.load_unattended_secret() is not None:
-                self._start_unattended_standby_sender()
+                self._start_passive_unattended_presence()
             self._update_tray_visuals()
             try:
                 if self._tray_icon is not None:
                     status_tray = self.unattended_store.get_public_status()
                     host_id = status_tray.get("host_id", "")
                     if status_tray.get("enabled") and status_tray.get("has_password"):
-                        tray_msg = f"Standby 0% GPU ativo para ID Fixo {host_id}. Use o icone da bandeja para abrir ou sair."
+                        tray_msg = f"Presenca Passiva (0% GPU) ativa para ID Fixo {host_id}. Use o icone da bandeja para abrir ou sair."
                     else:
                         tray_msg = "DA-V minimizado na bandeja. Configure uma senha em Acesso Nao Supervisionado quando quiser aceitar conexoes."
                     self._tray_icon.showMessage(
@@ -2496,6 +2744,7 @@ class DavMainWindow(QMainWindow):
         if hasattr(self, "_upd_init_timer"):
             self._upd_init_timer.stop()
         self._conn_hint_timer.stop()
+        self._stop_passive_unattended_presence()
         if self._active_p2p_client:
             self._active_p2p_client.stop()
         if hasattr(self, "tupa_checker") and self.tupa_checker:

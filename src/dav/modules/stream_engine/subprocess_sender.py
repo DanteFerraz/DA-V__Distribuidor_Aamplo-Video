@@ -51,16 +51,19 @@ from src.dav.modules.remote_desktop.workspace_agent import WorkspaceAgent
 from src.dav.modules.telemetry.stage_probe import probe_init, probe_send as _probe_send
 from src.dav.modules.transport_p2p.blind_relay import (
     MAGIC_RLY2,
+    MAGIC_RLY3,
+    RelayPacketFramer,
     normalize_pin,
     unwrap_relay_packet,
-    wrap_relay_packet,
 )
 from src.dav.modules.transport_p2p.candidates import is_lan_address
 from src.dav.modules.transport_p2p.crypto_pake import MAGIC_PAKE_ACK, MAGIC_PAKE_SYN, PakeRateLimiter
 from src.dav.modules.transport_p2p.data_plane import (
-    MAGIC_SALT_REQ,
+    MAGIC_SALT_REQ1,
     DataPlaneSender,
-    build_salt_probe_response,
+    SaltProbeRateLimiter,
+    build_salt_probe_response_v1,
+    verify_salt_probe_request_v1,
 )
 from src.dav.modules.transport_p2p.dualstack import (
     canonicalize_ip,
@@ -73,7 +76,7 @@ from src.dav.modules.transport_p2p.dualstack import (
     sendto_dualstack,
 )
 from src.dav.modules.transport_p2p.http_tunnel_relay import HttpTunnelRelayClient
-from src.dav.modules.transport_p2p.packetizer import MAGIC_ACK, MAGIC_PLI, MAGIC_RLY, MAGIC_SYN
+from src.dav.modules.transport_p2p.packetizer import MAGIC_RLY
 from src.dav.modules.universal_input.gamepad_virtual_hub import VirtualGamepadHub
 from src.dav.modules.universal_input.models import (
     ClientKeyboardProfileDTO,
@@ -192,10 +195,18 @@ class SenderTransportEndpoint:
         host_id: str = "",
         auth_salt_hex: str = "",
         unattended_perms: Optional[Dict[str, bool]] = None,
+        routing_pin: str = "",
+        relay_proto: int = 3,
+        inherited_sock: Optional[socket.socket] = None,
+        initial_packet: Optional[bytes] = None,
+        initial_addr: Optional[Tuple[str, int]] = None,
+        inherited_endpoint_info: Optional[Dict[str, object]] = None,
     ):
-        self.clean_pin = normalize_pin(pin)
         self.auth_mode = "unattended" if str(auth_mode).lower() == "unattended" else "interactive"
         self.host_id = str(host_id or "")
+        # Separacao estrita D1-A: `routing_pin` vai ao Relay; `pin` fica local no PAKE
+        self.routing_pin = normalize_pin(routing_pin or host_id or pin)
+        self.clean_pin = self.routing_pin
         self.auth_salt_hex = str(auth_salt_hex or "")
         self._unattended_perms = sanitize_unattended_permissions(unattended_perms or initial_permissions)
         self.require_host_approval = False if self.auth_mode == "unattended" else bool(require_host_approval)
@@ -204,7 +215,15 @@ class SenderTransportEndpoint:
         self._primary_approval_requested: bool = False
         self._primary_route_mode: str = "P2P"
         self._pending_peer_names: Dict[str, str] = {}
+        self._pending_peer_meta: Dict[str, Dict[str, Any]] = {}
         self._rate_limiter = PakeRateLimiter()
+        self._salt_rl = SaltProbeRateLimiter(max_per_window=5, window_sec=60.0)
+        self._last_pli_handled_mono: float = 0.0
+        self._last_hb_sent_mono: float = 0.0
+        self._last_rekey_check_mono: float = 0.0
+        self._bootstrap_packets: List[Tuple[bytes, Tuple[str, int], bool]] = []
+        if initial_packet and initial_addr:
+            self._bootstrap_packets.append((bytes(initial_packet), normalize_recv_addr(initial_addr), False))
         self.target_ip = canonicalize_ip(str(initial_target_ip or "").strip()) if initial_target_ip else ""
         self.target_port = int(initial_target_port or bind_port or 9000)
         self._target_ep: Optional[Tuple[str, int]] = (
@@ -220,6 +239,14 @@ class SenderTransportEndpoint:
         self.candidates: List[Tuple[str, int, str]] = []
         self.relay_addr: Optional[Tuple[str, int]] = None
         self.relay_token: str = ""
+        self.relay_proto: int = 3 if int(relay_proto or 3) >= 3 else 2
+        self._relay_canonical_host: str = ""
+        self._relay_framer = RelayPacketFramer(
+            self.routing_pin,
+            b"S",
+            relay_token=self.relay_token,
+            proto_level=self.relay_proto,
+        )
         self.relay_http_base_url: Optional[str] = None
         self.use_relay = False
         self.use_http_relay = False
@@ -282,31 +309,47 @@ class SenderTransportEndpoint:
         )
 
         desired_bind = int(bind_port or 9000)
-        self.sock = create_dualstack_udp_socket(bind_port=desired_bind, rcvbuf_mb=8, sndbuf_mb=32)
-        self.bound_port = int(self.sock.getsockname()[1])
-
-        if self.evt_queue is not None and not self.target_ip:
-            ep_info = discover_socket_endpoint(self.sock)
-            try:
-                self.evt_queue.put_nowait(("ENDPOINT_READY", ep_info))
-            except Exception:
-                pass
-            bind_tag = "[::]" if self.sock.family == socket.AF_INET6 else "0.0.0.0"
-            v6_extra = f" | IPv6: [{ep_info.get('public_ipv6')}]:{ep_info.get('public_ipv6_port')}" if ep_info.get("public_ipv6") else ""
-            print(
-                f"[Sender P2P] Socket UDP Dual-Stack vinculado em {bind_tag}:{self.bound_port} "
-                f"| STUN Publico: {ep_info.get('public_ip')}:{ep_info.get('public_port')} ({ep_info.get('nat_type')}){v6_extra}"
+        if inherited_sock is not None:
+            self.sock = inherited_sock
+            disable_win_udp_connreset(self.sock)
+            self.bound_port = int(self.sock.getsockname()[1])
+            ep_info_handoff = (
+                dict(inherited_endpoint_info)
+                if isinstance(inherited_endpoint_info, dict) and inherited_endpoint_info
+                else {"local_port": self.bound_port, "public_port": self.bound_port, "nat_type": "inherited"}
             )
-        else:
-            print(f"[Sender] Socket UDP Dual-Stack ativo na porta local {self.bound_port}.")
             if self.evt_queue is not None:
                 try:
-                    self.evt_queue.put_nowait((
-                        "ENDPOINT_READY",
-                        {"local_port": self.bound_port, "public_port": self.bound_port, "nat_type": "direct"},
-                    ))
+                    self.evt_queue.put_nowait(("ENDPOINT_READY", ep_info_handoff))
                 except Exception:
                     pass
+            print(f"[Sender P2P] Socket UDP herdado Zero-Gap na porta {self.bound_port} (NAT preservado).")
+        else:
+            self.sock = create_dualstack_udp_socket(bind_port=desired_bind, rcvbuf_mb=8, sndbuf_mb=32)
+            self.bound_port = int(self.sock.getsockname()[1])
+
+            if self.evt_queue is not None and not self.target_ip:
+                ep_info = discover_socket_endpoint(self.sock)
+                try:
+                    self.evt_queue.put_nowait(("ENDPOINT_READY", ep_info))
+                except Exception:
+                    pass
+                bind_tag = "[::]" if self.sock.family == socket.AF_INET6 else "0.0.0.0"
+                v6_extra = f" | IPv6: [{ep_info.get('public_ipv6')}]:{ep_info.get('public_ipv6_port')}" if ep_info.get("public_ipv6") else ""
+                print(
+                    f"[Sender P2P] Socket UDP Dual-Stack vinculado em {bind_tag}:{self.bound_port} "
+                    f"| STUN Publico: {ep_info.get('public_ip')}:{ep_info.get('public_port')} ({ep_info.get('nat_type')}){v6_extra}"
+                )
+            else:
+                print(f"[Sender] Socket UDP Dual-Stack ativo na porta local {self.bound_port}.")
+                if self.evt_queue is not None:
+                    try:
+                        self.evt_queue.put_nowait((
+                            "ENDPOINT_READY",
+                            {"local_port": self.bound_port, "public_port": self.bound_port, "nat_type": "direct"},
+                        ))
+                    except Exception:
+                        pass
 
         self.sock.setblocking(False)
 
@@ -377,7 +420,7 @@ class SenderTransportEndpoint:
         if self.relay_addr and addr == self.relay_addr:
             sendto_dualstack(
                 self.sock,
-                wrap_relay_packet(self.clean_pin, b"S", pkt, relay_token=self.relay_token or None),
+                self._relay_framer.wrap(pkt),
                 self.relay_addr[0],
                 self.relay_addr[1],
             )
@@ -385,7 +428,7 @@ class SenderTransportEndpoint:
         sendto_dualstack(self.sock, pkt, addr[0], int(addr[1]))
 
     def _start_http_relay_if_needed(self) -> None:
-        if self._http_relay is not None or not self.relay_http_base_url or not self.clean_pin:
+        if self._http_relay is not None or not self.relay_http_base_url or not self.routing_pin:
             return
 
         def _on_http_pkt(raw_pkt: bytes) -> None:
@@ -394,20 +437,29 @@ class SenderTransportEndpoint:
         def _on_http_conn() -> None:
             if not self.dp.pake.confirmed:
                 self.use_http_relay = True
+                self.dp.set_target_mtu_for_ip("", use_relay=True)
                 self.is_streaming_active.set()
                 if self._http_relay is not None:
                     self._http_relay.send_datagram(self.dp.build_pake_syn())
                 host_label = self.relay_addr[0] if self.relay_addr else self.relay_http_base_url or "relay"
-                port_label = self.relay_addr[1] if self.relay_addr else 80
-                self._emit_event(("P2P_LOCKED", str(host_label), int(port_label), "Blind Relay HTTP"))
+                port_label = self.relay_addr[1] if self.relay_addr else 443
+                mode_lbl = (
+                    "Blind Relay WSS"
+                    if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                    else "Blind Relay HTTP"
+                )
+                self._emit_event(("P2P_LOCKED", str(host_label), int(port_label), mode_lbl))
 
         self._http_relay = HttpTunnelRelayClient(
             base_url=self.relay_http_base_url,
-            pin=self.clean_pin,
+            pin=self.routing_pin,
             role="S",
             on_packet_rx=_on_http_pkt,
             on_connected=_on_http_conn,
             relay_token=self.relay_token,
+            prefer_websocket=True,
+            proto_version="5.4.0",
+            canonical_host=self._relay_canonical_host,
         )
         self._http_relay.start()
 
@@ -599,6 +651,29 @@ class SenderTransportEndpoint:
             if entry["dp"].pake.confirmed:
                 for rf in entry["ws_agent"].channel.poll_retransmits(now_mono=now_m):
                     entry["dp"].send_workspace_datagram(rf)
+        # Heartbeat AEAD leve a cada 1.5s + verificacao periodica de rekey
+        if (now_m - self._last_hb_sent_mono) >= 1.5:
+            self._last_hb_sent_mono = now_m
+            if self.dp.pake.confirmed:
+                hb = self.dp.build_heartbeat_datagram()
+                if hb is not None:
+                    self.send_datagram(hb)
+            for entry in list(self._extra_peers.values()):
+                if entry["dp"].pake.confirmed:
+                    hb_e = entry["dp"].build_heartbeat_datagram()
+                    if hb_e is not None:
+                        self._send_to_addr(hb_e, entry["addr"])
+        if (now_m - self._last_rekey_check_mono) >= 10.0:
+            self._last_rekey_check_mono = now_m
+            if self.dp.pake.confirmed:
+                rk = self.dp.maybe_initiate_rekey()
+                if rk is not None:
+                    self.send_datagram(rk)
+            for entry in list(self._extra_peers.values()):
+                if entry["dp"].pake.confirmed:
+                    rk_e = entry["dp"].maybe_initiate_rekey()
+                    if rk_e is not None:
+                        self._send_to_addr(rk_e, entry["addr"])
         self._check_stale_peers(now_m)
 
     def _active_peer_count(self) -> int:
@@ -606,7 +681,7 @@ class SenderTransportEndpoint:
         cnt += sum(1 for v in list(self._extra_peers.values()) if v["dp"].pake.confirmed and v.get("approved"))
         return cnt
 
-    def _check_stale_peers(self, now_mono: float, idle_timeout: float = 18.0) -> None:
+    def _check_stale_peers(self, now_mono: float, idle_timeout: float = 6.0) -> None:
         for _, entry in list(self._extra_peers.items()):
             if entry["dp"].pake.confirmed and (now_mono - float(entry.get("last_seen", now_mono))) >= idle_timeout:
                 self.disconnect_peer(entry["peer_id"], reason="timeout")
@@ -707,7 +782,7 @@ class SenderTransportEndpoint:
         if self.use_relay and self.relay_addr:
             sendto_dualstack(
                 self.sock,
-                wrap_relay_packet(self.clean_pin, b"S", syn_pkt, relay_token=self.relay_token or None),
+                self._relay_framer.wrap(syn_pkt),
                 self.relay_addr[0],
                 self.relay_addr[1],
             )
@@ -767,13 +842,25 @@ class SenderTransportEndpoint:
                     relay_dict = cmd[3] if len(cmd) > 3 and isinstance(cmd[3], dict) else peer_dict.get("_relay")
                     new_cands = build_peer_candidates(peer_dict, my_public_ip=my_pub_ip)
                     p_name = str(peer_dict.get("node_name") or "Convidado Remoto")[:64]
+                    p_legacy = bool(peer_dict.get("legacy_peer", False))
+                    p_ver = str(peer_dict.get("client_version") or "")
                     for cip, _, _ in new_cands:
                         self._pending_peer_names[cip] = p_name
+                        self._pending_peer_meta[cip] = {"legacy_peer": p_legacy, "client_version": p_ver}
                     if relay_dict and relay_dict.get("host") and relay_dict.get("port"):
                         r_host = canonicalize_ip(str(relay_dict["host"]))
                         self.relay_addr = (r_host, int(relay_dict["port"]))
                         if relay_dict.get("token"):
                             self.relay_token = str(relay_dict["token"]).strip()
+                        if relay_dict.get("proto"):
+                            self.relay_proto = 3 if int(relay_dict["proto"]) >= 3 else 2
+                        if relay_dict.get("canonical_host"):
+                            self._relay_canonical_host = str(relay_dict["canonical_host"]).strip()
+                        self._relay_framer.update(
+                            routing_pin=self.routing_pin,
+                            relay_token=self.relay_token,
+                            proto_level=self.relay_proto,
+                        )
                         if relay_dict.get("http_base_url"):
                             self.relay_http_base_url = str(relay_dict["http_base_url"])
                         elif not self.relay_http_base_url:
@@ -823,6 +910,18 @@ class SenderTransportEndpoint:
                         self.last_relay_bind = 0.0
                         self._send_punch_burst()
                         print(f"[Sender P2P] Hole-Punching PAKE concorrente para candidatos: {self.candidates}")
+                elif action == "PEER_BYE_BY_IP":
+                    bye_ip = canonicalize_ip(str(cmd[1] or "")) if len(cmd) > 1 else ""
+                    disconnected_any = False
+                    for entry in list(self._extra_peers.values()):
+                        if bye_ip and canonicalize_ip(entry["addr"][0]) == bye_ip:
+                            self.disconnect_peer(entry["peer_id"], reason="rendezvous_peer_bye")
+                            disconnected_any = True
+                    if self.dp.pake.confirmed and (
+                        (bye_ip and canonicalize_ip(self.target_ip) == bye_ip)
+                        or (not disconnected_any and not self._extra_peers)
+                    ):
+                        self.disconnect_peer("peer:primary", reason="rendezvous_peer_bye")
                 elif action in ("REQUEST_KEYFRAME", "request_idr"):
                     if encoder is not None:
                         encoder.request_keyframe(force=True)
@@ -961,10 +1060,13 @@ class SenderTransportEndpoint:
                             self._emit_event(("log", "WARN", f"[Arquivo P2P] Falha ao enviar: {f_exc}"))
 
         incoming_batch: List[Tuple[bytes, Tuple[str, int], bool]] = []
+        if self._bootstrap_packets:
+            incoming_batch.extend(self._bootstrap_packets)
+            self._bootstrap_packets.clear()
         while self._http_rx_queue:
             try:
                 hpkt = self._http_rx_queue.popleft()
-                r_ep = self.relay_addr or ("http-relay", 80)
+                r_ep = self.relay_addr or ("http-relay", 443)
                 incoming_batch.append((hpkt, r_ep, True))
             except IndexError:
                 break
@@ -976,9 +1078,9 @@ class SenderTransportEndpoint:
                 break
             if raw_pkt:
                 norm_addr = normalize_recv_addr(raw_addr)
-                if raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
+                if raw_pkt.startswith(MAGIC_RLY3) or raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
                     unwrapped = unwrap_relay_packet(raw_pkt)
-                    if unwrapped and unwrapped[0] == self.clean_pin:
+                    if unwrapped and unwrapped[0] in (self.routing_pin, self.routing_pin[:8]):
                         raw_pkt = unwrapped[2]
                 incoming_batch.append((raw_pkt, norm_addr, False))
 
@@ -988,18 +1090,20 @@ class SenderTransportEndpoint:
             if not from_http_relay and self._rate_limiter.is_blocked(in_addr[0]):
                 continue
 
-            if in_pkt.startswith(MAGIC_SALT_REQ):
-                rsp = build_salt_probe_response(self.auth_mode, self.host_id or self._pin_raw, self.auth_salt_hex)
-                if from_http_relay and self._http_relay is not None:
-                    self._http_relay.send_datagram(rsp)
-                else:
-                    sendto_dualstack(self.sock, rsp, in_addr[0], int(in_addr[1]))
-                continue
+            if in_pkt.startswith(MAGIC_SALT_REQ1):
+                probe_id = self.host_id or self.routing_pin
+                nonce = verify_salt_probe_request_v1(in_pkt, probe_id)
+                if nonce is not None and (from_http_relay or self._salt_rl.allow(in_addr[0])):
+                    rsp = build_salt_probe_response_v1(self.auth_mode, self.auth_salt_hex, nonce)
+                    if from_http_relay and self._http_relay is not None:
+                        self._http_relay.send_datagram(rsp)
+                    else:
+                        sendto_dualstack(self.sock, rsp, in_addr[0], int(in_addr[1]))
                 continue
 
             # Roteamento PAKE multi-peer (distingue Peer 1 vs Peers adicionais 2..4 pelo nonce CPace de 16B)
             is_pake_pkt = (
-                (in_pkt.startswith(MAGIC_PAKE_SYN) and len(in_pkt) == 65)
+                (in_pkt.startswith(MAGIC_PAKE_SYN) and len(in_pkt) in (65, 81))
                 or (in_pkt.startswith(MAGIC_PAKE_ACK) and len(in_pkt) == 81)
             )
             if is_pake_pkt:
@@ -1090,6 +1194,13 @@ class SenderTransportEndpoint:
                             elif ex_evt == "workspace_msg" and ex_payload is not None:
                                 msgs = extra_entry["ws_agent"].handle_incoming_wire(ex_payload, is_host=True)
                                 self._handle_host_ws_messages(extra_entry["peer_id"], msgs)
+                            elif ex_evt == "pli":
+                                now_pli = time.monotonic()
+                                if encoder is not None and (now_pli - self._last_pli_handled_mono) >= 0.20:
+                                    self._last_pli_handled_mono = now_pli
+                                    encoder.request_keyframe(force=False)
+                            elif ex_evt == "rekey_ack" and ex_payload is not None:
+                                self._send_to_addr(ex_payload, extra_entry["addr"])
                             break
             if handled_by_extra:
                 continue
@@ -1141,12 +1252,18 @@ class SenderTransportEndpoint:
                     self.use_http_relay = True
                     self.use_relay = False
                     self.punch_locked = True
-                    self._primary_route_mode = "Blind Relay HTTP"
+                    self.dp.set_target_mtu_for_ip("", use_relay=True)
+                    self._primary_route_mode = (
+                        "Blind Relay WSS"
+                        if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                        else "Blind Relay HTTP"
+                    )
                     if self._primary_approved:
                         self.is_streaming_active.set()
                 elif from_udp_relay and not self.punch_locked:
                     self.use_relay = True
                     self.punch_locked = True
+                    self.dp.set_target_mtu_for_ip("", use_relay=True)
                     self._primary_route_mode = "Blind Relay UDP"
                     if self._primary_approved:
                         self.is_streaming_active.set()
@@ -1157,7 +1274,7 @@ class SenderTransportEndpoint:
                     elif from_udp_relay and self.relay_addr:
                         sendto_dualstack(
                             self.sock,
-                            wrap_relay_packet(self.clean_pin, b"S", reply_ack, relay_token=self.relay_token or None),
+                            self._relay_framer.wrap(reply_ack),
                             self.relay_addr[0],
                             self.relay_addr[1],
                         )
@@ -1193,6 +1310,7 @@ class SenderTransportEndpoint:
                         self._primary_approval_requested = True
                         peer_ip = self.target_ip or in_addr[0]
                         peer_port = self.target_port or int(in_addr[1])
+                        p_meta = self._pending_peer_meta.get(peer_ip) or {}
                         self._emit_event((
                             "PEER_APPROVAL_REQUEST",
                             {
@@ -1203,6 +1321,8 @@ class SenderTransportEndpoint:
                                 "mode": self._primary_route_mode,
                                 "sas_code": self.dp.pake.sas_code,
                                 "node_name": self._pending_peer_names.get(peer_ip, "Convidado Remoto"),
+                                "legacy_peer": bool(p_meta.get("legacy_peer", False)),
+                                "client_version": str(p_meta.get("client_version", "")),
                             },
                         ))
                 continue
@@ -1215,13 +1335,23 @@ class SenderTransportEndpoint:
                     msgs = self.workspace_agent.handle_incoming_wire(reply_ack, is_host=True)
                     self._handle_host_ws_messages("peer:primary", msgs)
                 continue
-            elif evt == "sqp_ack":
+            elif evt == "pli":
+                now_pli = time.monotonic()
+                if self._primary_approved and encoder is not None and (now_pli - self._last_pli_handled_mono) >= 0.20:
+                    self._last_pli_handled_mono = now_pli
+                    encoder.request_keyframe(force=False)
+                continue
+            elif evt == "rekey_ack" and reply_ack is not None:
+                self.send_datagram(reply_ack)
+                continue
+            elif evt in ("sqp_ack", "heartbeat", "rekey_completed"):
                 continue
 
             if in_pkt in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
                 if (not self.punch_locked or not self.dp.pake.confirmed) and self.relay_addr:
                     was_relay = self.use_relay
                     self.use_relay = True
+                    self.dp.set_target_mtu_for_ip("", use_relay=True)
                     if self._primary_approved:
                         self.is_streaming_active.set()
                     self._send_punch_burst()
@@ -1239,7 +1369,7 @@ class SenderTransportEndpoint:
                 if elapsed_punch >= 0.85 and self.relay_addr and not self.use_relay and (now - self.last_relay_bind >= 0.3):
                     sendto_dualstack(
                         self.sock,
-                        wrap_relay_packet(self.clean_pin, b"S", b"BIND", relay_token=self.relay_token or None),
+                        self._relay_framer.wrap(b"BIND"),
                         self.relay_addr[0],
                         self.relay_addr[1],
                     )
@@ -1274,7 +1404,7 @@ class SenderTransportEndpoint:
         use_rly = self.use_relay
         rly = self.relay_addr
         if use_rly and rly:
-            wrapped = wrap_relay_packet(self.clean_pin, b"S", pkt, relay_token=self.relay_token or None)
+            wrapped = self._relay_framer.wrap(pkt)
             sendto_dualstack(self.sock, wrapped, rly[0], rly[1])
             return
 
@@ -1333,6 +1463,11 @@ def run_sender_subprocess(
     host_id: str = "",
     auth_salt_hex: str = "",
     unattended_perms: Optional[Dict[str, bool]] = None,
+    routing_pin: str = "",
+    inherited_sock: Optional[socket.socket] = None,
+    initial_packet: Optional[bytes] = None,
+    initial_addr: Optional[Tuple[str, int]] = None,
+    inherited_endpoint_info: Optional[Dict[str, object]] = None,
 ):
     """Subprocesso dedicado de captura, compressao e envio UDP a 60 FPS."""
     if sys.platform == "win32":
@@ -1430,6 +1565,11 @@ def run_sender_subprocess(
         host_id=host_id,
         auth_salt_hex=auth_salt_hex,
         unattended_perms=unattended_perms,
+        routing_pin=routing_pin,
+        inherited_sock=inherited_sock,
+        initial_packet=initial_packet,
+        initial_addr=initial_addr,
+        inherited_endpoint_info=inherited_endpoint_info,
     )
 
     _tel_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2009,10 +2149,17 @@ def run_sender_subprocess(
         last_hk = time.monotonic()
         while not stop_event.is_set():
             try:
-                rlist, _, _ = select.select([transport.sock], [], [], 0.002)
+                is_idle = (
+                    not transport.has_any_confirmed_peer()
+                    and not transport.candidates
+                    and not transport.target_ip
+                    and not transport._bootstrap_packets
+                )
+                rlist, _, _ = select.select([transport.sock], [], [], 0.05 if is_idle else 0.002)
                 if (
                     rlist
                     or transport._http_rx_queue
+                    or transport._bootstrap_packets
                     or not transport.dp.pake.confirmed
                     or (cmd_queue is not None and not cmd_queue.empty())
                 ):
@@ -2022,7 +2169,7 @@ def run_sender_subprocess(
                     last_hk = now_hk
                     transport.tick_remote_housekeeping(now_mono=now_hk)
             except Exception:
-                time.sleep(0.002)
+                time.sleep(0.005)
 
     t_ctrl = threading.Thread(target=_control_rx_worker, daemon=True, name="DAV-Control-RX")
     t_ctrl.start()

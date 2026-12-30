@@ -350,7 +350,9 @@ def test_receiver_worker_zero_ghosting_never_releases_broken_pframes_after_450ms
 
         # Frame 1: IDR limpo (deve passar!)
         tx_dp.send_video_frame(b"IDR1" + b"\x01" * 600, is_keyframe=True, frame_interval_sec=1 / 60.0)
-        time.sleep(0.08)
+        d1_deadline = time.monotonic() + 1.0
+        while time.monotonic() < d1_deadline and len(delivered) < 1:
+            time.sleep(0.01)
         assert len(delivered) == 1 and delivered[0][1] is True
 
         # Simula perda completa do Frame 2 (avanca _video_frame_id sem enviar!)
@@ -363,12 +365,10 @@ def test_receiver_worker_zero_ghosting_never_releases_broken_pframes_after_450ms
             try:
                 while True:
                     p_in, _ = s_tx.recvfrom(4096)
-                    if p_in.startswith(b"DAV_P2P_PLI"):
-                        pli_received.append(p_in)
-                    else:
-                        evt, payload = tx_dp.handle_incoming_packet(p_in)
-                        if evt == "workspace_msg" and payload:
-                            pli_received.append(payload)
+                    assert not p_in.startswith(b"DAV_P2P_PLI"), "PLI em texto claro proibido em v5.4+"
+                    evt, payload = tx_dp.handle_incoming_packet(p_in)
+                    if evt in ("workspace_msg", "pli") and payload is not None:
+                        pli_received.append(payload)
             except socket.timeout:
                 pass
 
@@ -378,7 +378,9 @@ def test_receiver_worker_zero_ghosting_never_releases_broken_pframes_after_450ms
 
         # Envia IDR limpo de recuperacao -> fluxo volta imediatamente!
         tx_dp.send_video_frame(b"IDR2" + b"\x03" * 600, is_keyframe=True, frame_interval_sec=1 / 60.0)
-        time.sleep(0.08)
+        d2_deadline = time.monotonic() + 1.0
+        while time.monotonic() < d2_deadline and len(delivered) < 2:
+            time.sleep(0.01)
         assert len(delivered) == 2 and delivered[1][1] is True
     finally:
         rx.stop()
@@ -612,7 +614,7 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
         assert b"ENC_VIDEO_FRAME_001" in rx_http_pkts
         assert b"ENC_INPUT_GAMEPAD_001" in tx_http_pkts
 
-        # B. Teste Blind Relay UDP Cross-Family autenticado (DAV_RLY2): Sender IPv4 <-> Receiver IPv6
+        # B. Teste Blind Relay UDP Cross-Family autenticado (DAV_RLY3 para v5.4+): Sender IPv4 <-> Receiver IPv6
         if getattr(socket, "has_ipv6", False):
             s_v4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             r_v6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
@@ -621,18 +623,18 @@ def test_rendezvous_http_stream_relay_and_cross_family_udp_relay():
             try:
                 s_v4.bind(("127.0.0.1", 0))
                 r_v6.bind(("::1", 0))
-                s_v4.sendto(wrap_relay_packet("909808", b"S", b"BIND", relay_token=s_relay_tok), ("127.0.0.1", stun_port))
+                s_v4.sendto(wrap_relay_packet("909808", b"S", b"BIND", relay_token=s_relay_tok, seq=1, proto_level=3), ("127.0.0.1", stun_port))
                 assert s_v4.recvfrom(64)[0] in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY")
-                r_v6.sendto(wrap_relay_packet("909808", b"R", b"BIND", relay_token=r_relay_tok), ("::1", stun_port))
+                r_v6.sendto(wrap_relay_packet("909808", b"R", b"BIND", relay_token=r_relay_tok, seq=1, proto_level=3), ("::1", stun_port))
                 assert r_v6.recvfrom(64)[0] in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY")
 
                 # Envia pacote cifrado do IPv4-only -> chega no IPv6-only!
-                s_v4.sendto(wrap_relay_packet("909808", b"S", b"CROSS_FAMILY_V4_TO_V6", relay_token=s_relay_tok), ("127.0.0.1", stun_port))
+                s_v4.sendto(wrap_relay_packet("909808", b"S", b"CROSS_FAMILY_V4_TO_V6", relay_token=s_relay_tok, seq=2, proto_level=3), ("127.0.0.1", stun_port))
                 got_v6, _ = r_v6.recvfrom(128)
                 assert got_v6 == b"CROSS_FAMILY_V4_TO_V6"
 
                 # Envia retorno do IPv6-only -> chega no IPv4-only!
-                r_v6.sendto(wrap_relay_packet("909808", b"R", b"CROSS_FAMILY_V6_TO_V4", relay_token=r_relay_tok), ("::1", stun_port))
+                r_v6.sendto(wrap_relay_packet("909808", b"R", b"CROSS_FAMILY_V6_TO_V4", relay_token=r_relay_tok, seq=2, proto_level=3), ("::1", stun_port))
                 # Drena eventual DAV_RLY_PEER_READY antes do payload
                 got_v4 = b""
                 for _ in range(3):

@@ -30,9 +30,14 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-MAGIC_PAKE_SYN = b"DAV_P2P_SYN2"  # 12B magic + 4B proto tag + 1B role + 16B nonce + 32B share = 65B
-MAGIC_PAKE_ACK = b"DAV_P2P_ACK2"  # + 16B confirm_mac = 81B
-PAKE_PROTOCOL_TAG = b"DAV5"       # Tag constante de protocolo (0 bits derivados do PIN -> elimina ataque offline)
+MAGIC_PAKE_SYN = b"DAV_P2P_SYN2"     # 12B magic + 4B proto tag + 1B role + 16B nonce + 32B share = 65B (+16B cookie = 81B)
+MAGIC_PAKE_ACK = b"DAV_P2P_ACK2"     # + 16B confirm_mac = 81B
+MAGIC_PAKE_COOKIE = b"DAV_P2P_CK01"  # 12B magic + 16B client_nonce + 16B stateless cookie = 44B
+PAKE_PROTOCOL_TAG = b"DAV5"          # Tag constante de protocolo (0 bits derivados do PIN -> elimina ataque offline)
+
+REKEY_MAX_PACKETS = 1 << 26          # 67.108.864 pacotes por epoca (longe do limite 2^32)
+REKEY_MAX_AGE_SEC = 1800.0           # 30 minutos por epoca
+REKEY_GRACE_SEC = 5.0                # Janela de coexistencia na recepcao durante virada de epoca
 
 _CURVE25519_P = (1 << 255) - 19
 _CURVE25519_A = 486662
@@ -125,6 +130,83 @@ class PakeRateLimiter:
             self._blocked_until.pop(ip, None)
 
 
+class StatelessCookieManager:
+    """
+    Protecao anti-DoS e anti-amplificacao pre-X25519 (inspirada no WireGuard Cookie):
+    gera e valida cookies HMAC-SHA256 rotativos (120s) vinculados a `(ip, porta, client_nonce)`
+    sem armazenar estado por atacante nem executar multiplicacao escalar Curve25519.
+    """
+
+    def __init__(
+        self,
+        rotation_sec: float = 120.0,
+        burst_threshold_per_10s: int = 4,
+        always_require: bool = False,
+    ):
+        self._rotation_sec = max(15.0, float(rotation_sec))
+        self._burst_threshold = max(1, int(burst_threshold_per_10s))
+        self._always_require = bool(always_require)
+        self._cur_secret = secrets.token_bytes(32)
+        self._prev_secret = self._cur_secret
+        self._last_rot = time.monotonic()
+        self._ip_hits: Dict[str, List[float]] = {}
+        self._lock = threading.Lock()
+
+    def _maybe_rotate_locked(self, now: float) -> None:
+        if (now - self._last_rot) >= self._rotation_sec:
+            self._prev_secret = self._cur_secret
+            self._cur_secret = secrets.token_bytes(32)
+            self._last_rot = now
+
+    @staticmethod
+    def _compute(secret: bytes, ip: str, port: int, client_nonce: bytes) -> bytes:
+        msg = f"DAV-CK-V1|{ip}|{int(port)}|".encode("utf-8") + bytes(client_nonce[:16])
+        return hmac.new(secret, msg, hashlib.sha256).digest()[:16]
+
+    def should_challenge(self, ip: str, now_mono: Optional[float] = None) -> bool:
+        if self._always_require:
+            return True
+        if not ip:
+            return False
+        now = now_mono if now_mono is not None else time.monotonic()
+        cutoff = now - 10.0
+        with self._lock:
+            hist = [t for t in self._ip_hits.get(ip, []) if t >= cutoff]
+            hist.append(now)
+            if len(self._ip_hits) > 2048:
+                self._ip_hits.clear()
+            self._ip_hits[ip] = hist
+            return len(hist) > self._burst_threshold
+
+    def build_cookie_challenge(self, ip: str, port: int, client_nonce: bytes) -> bytes:
+        now = time.monotonic()
+        with self._lock:
+            self._maybe_rotate_locked(now)
+            cookie = self._compute(self._cur_secret, ip, port, client_nonce)
+        return MAGIC_PAKE_COOKIE + bytes(client_nonce[:16]) + cookie
+
+    def verify_cookie(self, ip: str, port: int, client_nonce: bytes, cookie: bytes) -> bool:
+        if not cookie or len(cookie) != 16 or len(client_nonce) != 16:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._maybe_rotate_locked(now)
+            s_cur, s_prev = self._cur_secret, self._prev_secret
+        c1 = self._compute(s_cur, ip, port, client_nonce)
+        if hmac.compare_digest(cookie, c1):
+            return True
+        if s_prev != s_cur:
+            c2 = self._compute(s_prev, ip, port, client_nonce)
+            return hmac.compare_digest(cookie, c2)
+        return False
+
+    @staticmethod
+    def parse_cookie_challenge(data: bytes) -> Optional[Tuple[bytes, bytes]]:
+        if not data or len(data) != 44 or not data.startswith(MAGIC_PAKE_COOKIE):
+            return None
+        return data[12:28], data[28:44]
+
+
 def map_pin_to_curve25519_u(pin: str) -> bytes:
     """
     Mapeia o PIN para uma coordenada u valida no subgrupo de ordem prima do Curve25519
@@ -176,11 +258,74 @@ class ReplayWindow:
         return True
 
 
+class _CipherEpoch:
+    """Snapshot imutavel de uma epoca AEAD (lock-free no caminho critico TX)."""
+
+    __slots__ = (
+        "epoch_id",
+        "enc",
+        "dec",
+        "enc_s0",
+        "enc_s1",
+        "enc_s2",
+        "dec_s0",
+        "dec_s1",
+        "dec_s2",
+        "created_mono",
+        "replays",
+        "replay_lock",
+        "replay_window_size",
+    )
+
+    def __init__(
+        self,
+        epoch_id: int,
+        enc_key: bytes,
+        dec_key: bytes,
+        enc_salt: bytes,
+        dec_salt: bytes,
+        replay_window_size: int = 1024,
+    ):
+        self.epoch_id = int(epoch_id) & 0xFF
+        self.enc = ChaCha20Poly1305(enc_key)
+        self.dec = ChaCha20Poly1305(dec_key)
+        self.enc_s0, self.enc_s1, self.enc_s2 = struct.unpack("!III", enc_salt)
+        self.dec_s0, self.dec_s1, self.dec_s2 = struct.unpack("!III", dec_salt)
+        self.created_mono = time.monotonic()
+        self.replay_window_size = int(replay_window_size)
+        self.replays: Dict[int, ReplayWindow] = {
+            0: ReplayWindow(size=replay_window_size),  # Video + FEC (1024 contra reordenacao Wi-Fi/WAN)
+            2: ReplayWindow(size=256),                 # Audio
+            3: ReplayWindow(size=256),                 # Control (SQP_ACK / HB / PLI / Rekey)
+            4: ReplayWindow(size=512),                 # Remote Input (250 Hz + 2x transitions)
+            5: ReplayWindow(size=256),                 # Workspace Channel (ARQ / Echo / PTY)
+        }
+        self.replay_lock = threading.Lock()
+
+    def make_enc_nonce(self, ssrc: int, frame_id: int, seq_num: int, payload_type: int = 0) -> bytes:
+        domain_ssrc = (ssrc ^ ((payload_type & 0xFF) << 24) ^ (self.epoch_id << 16)) & 0xFFFFFFFF
+        return struct.pack(
+            "!III",
+            self.enc_s0 ^ domain_ssrc,
+            self.enc_s1 ^ (frame_id & 0xFFFFFFFF),
+            self.enc_s2 ^ (seq_num & 0xFFFFFFFF),
+        )
+
+    def make_dec_nonce(self, ssrc: int, frame_id: int, seq_num: int, payload_type: int = 0) -> bytes:
+        domain_ssrc = (ssrc ^ ((payload_type & 0xFF) << 24) ^ (self.epoch_id << 16)) & 0xFFFFFFFF
+        return struct.pack(
+            "!III",
+            self.dec_s0 ^ domain_ssrc,
+            self.dec_s1 ^ (frame_id & 0xFFFFFFFF),
+            self.dec_s2 ^ (seq_num & 0xFFFFFFFF),
+        )
+
+
 class PacketCipher:
     """
     Motor AEAD ChaCha20-Poly1305 (RFC 8439) com chaves direcionais derivadas via PAKE,
-    nonce de 96 bits livre de colisoes (salt_12 XOR (SSRC || FrameID || SeqNum)) e
-    autenticacao integral do cabecalho de 32 bytes como AAD.
+    epocas imutaveis lock-free (`_CipherEpoch`) para rotacao de chaves HKDF/X25519 sem
+    reutilizacao de nonce, janela anti-replay de 1024 pacotes em Video/FEC e AAD de 32B.
     """
 
     def __init__(
@@ -189,43 +334,141 @@ class PacketCipher:
         dec_key: bytes,
         enc_salt: bytes,
         dec_salt: bytes,
-        replay_window_size: int = 256,
+        replay_window_size: int = 1024,
+        chain_key: Optional[bytes] = None,
+        role: str = "S",
     ):
         if len(enc_key) != 32 or len(dec_key) != 32:
             raise ValueError("As chaves AEAD devem ter exatamente 32 bytes.")
         if len(enc_salt) != 12 or len(dec_salt) != 12:
             raise ValueError("Os salts AEAD devem ter exatamente 12 bytes.")
-        self._enc = ChaCha20Poly1305(enc_key)
-        self._dec = ChaCha20Poly1305(dec_key)
-        self._enc_s0, self._enc_s1, self._enc_s2 = struct.unpack("!III", enc_salt)
-        self._dec_s0, self._dec_s1, self._dec_s2 = struct.unpack("!III", dec_salt)
-        self._replays: Dict[int, ReplayWindow] = {
-            0: ReplayWindow(size=replay_window_size),  # Video + FEC
-            2: ReplayWindow(size=128),                 # Audio
-            3: ReplayWindow(size=128),                 # Control (SQP_ACK)
-            4: ReplayWindow(size=512),                 # Remote Input (250 Hz + 2x transitions)
-            5: ReplayWindow(size=256),                 # Workspace Channel (ARQ / Echo / PTY)
-        }
+        self._role = "S" if str(role).upper().startswith("S") else "R"
         self._replay_window_size = int(replay_window_size)
-        self._lock = threading.Lock()
-
-    def _make_enc_nonce(self, ssrc: int, frame_id: int, seq_num: int, payload_type: int = 0) -> bytes:
-        domain_ssrc = (ssrc ^ ((payload_type & 0xFF) << 24)) & 0xFFFFFFFF
-        return struct.pack(
-            "!III",
-            self._enc_s0 ^ domain_ssrc,
-            self._enc_s1 ^ (frame_id & 0xFFFFFFFF),
-            self._enc_s2 ^ (seq_num & 0xFFFFFFFF),
+        self._chain_key: bytes = (
+            bytes(chain_key)
+            if (chain_key is not None and len(chain_key) == 32)
+            else hashlib.sha256(b"DAV-CHAIN-INIT|" + enc_key + dec_key).digest()
         )
+        ep0 = _CipherEpoch(0, enc_key, dec_key, enc_salt, dec_salt, replay_window_size=self._replay_window_size)
+        self._tx_epoch: _CipherEpoch = ep0
+        self._rx_epochs: Dict[int, Tuple[_CipherEpoch, float]] = {0: (ep0, 0.0)}
+        self._tx_sealed_count: int = 0
+        self._rekey_lock = threading.Lock()
+        self._pending_rekey_priv: Optional[X25519PrivateKey] = None
+        self._pending_rekey_epoch: Optional[int] = None
+        self._pending_rekey_started: float = 0.0
 
-    def _make_dec_nonce(self, ssrc: int, frame_id: int, seq_num: int, payload_type: int = 0) -> bytes:
-        domain_ssrc = (ssrc ^ ((payload_type & 0xFF) << 24)) & 0xFFFFFFFF
-        return struct.pack(
-            "!III",
-            self._dec_s0 ^ domain_ssrc,
-            self._dec_s1 ^ (frame_id & 0xFFFFFFFF),
-            self._dec_s2 ^ (seq_num & 0xFFFFFFFF),
-        )
+        # Atributos legados mantidos para compatibilidade de inspecao
+        self._enc = ep0.enc
+        self._dec = ep0.dec
+        self._lock = ep0.replay_lock
+
+    @property
+    def current_epoch_id(self) -> int:
+        return self._tx_epoch.epoch_id
+
+    def active_tx_epoch(self) -> _CipherEpoch:
+        """Retorna snapshot imutavel da epoca TX atual (capturar uma vez por quadro)."""
+        return self._tx_epoch
+
+    def needs_rekey(
+        self,
+        now_mono: Optional[float] = None,
+        max_packets: int = REKEY_MAX_PACKETS,
+        max_age_sec: float = REKEY_MAX_AGE_SEC,
+    ) -> bool:
+        now = now_mono if now_mono is not None else time.monotonic()
+        ep = self._tx_epoch
+        if self._tx_sealed_count >= max_packets:
+            return True
+        if (now - ep.created_mono) >= max_age_sec:
+            return True
+        return False
+
+    def create_rekey_offer(self) -> Tuple[int, bytes]:
+        """Inicia oferta efemera X25519 para a proxima epoca `(next_epoch, pub_bytes_32)`."""
+        with self._rekey_lock:
+            next_ep = (self._tx_epoch.epoch_id + 1) & 0xFF
+            priv = X25519PrivateKey.generate()
+            pub_b = priv.public_key().public_bytes_raw()
+            self._pending_rekey_priv = priv
+            self._pending_rekey_epoch = next_ep
+            self._pending_rekey_started = time.monotonic()
+            return next_ep, pub_b
+
+    def _derive_epoch_from_shared(self, next_ep: int, shared_z: bytes) -> _CipherEpoch:
+        info = b"DAV-REKEY-v5.4|" + bytes([next_ep & 0xFF])
+        okm = HKDF(
+            algorithm=hashes.SHA256(),
+            length=120,
+            salt=self._chain_key,
+            info=info,
+        ).derive(shared_z)
+        key_s2r = okm[0:32]
+        key_r2s = okm[32:64]
+        salt_s2r = okm[64:76]
+        salt_r2s = okm[76:88]
+        new_chain = okm[88:120]
+        self._chain_key = new_chain
+        if self._role == "S":
+            return _CipherEpoch(next_ep, key_s2r, key_r2s, salt_s2r, salt_r2s, self._replay_window_size)
+        return _CipherEpoch(next_ep, key_r2s, key_s2r, salt_r2s, salt_s2r, self._replay_window_size)
+
+    def _install_new_epoch_locked(self, new_ep: _CipherEpoch, activate_tx: bool = True) -> None:
+        now = time.monotonic()
+        old_ep = self._tx_epoch
+        # Mantem a epoca anterior viva por `REKEY_GRACE_SEC` na recepcao
+        new_rx: Dict[int, Tuple[_CipherEpoch, float]] = {new_ep.epoch_id: (new_ep, 0.0)}
+        if old_ep.epoch_id != new_ep.epoch_id:
+            new_rx[old_ep.epoch_id] = (old_ep, now + REKEY_GRACE_SEC)
+        self._rx_epochs = new_rx
+        if activate_tx:
+            self._tx_epoch = new_ep
+            self._tx_sealed_count = 0
+            self._enc = new_ep.enc
+            self._dec = new_ep.dec
+
+    def accept_rekey_offer(self, offered_epoch: int, peer_pub_bytes: bytes) -> Optional[Tuple[int, bytes]]:
+        """Responde oferta de rekey do peer, deriva a nova epoca e ativa TX/RX atomicamente."""
+        if len(peer_pub_bytes) != 32 or peer_pub_bytes == _ALL_ZERO_32:
+            return None
+        with self._rekey_lock:
+            expected_ep = (self._tx_epoch.epoch_id + 1) & 0xFF
+            if (offered_epoch & 0xFF) != expected_ep:
+                return None
+            try:
+                peer_pub = X25519PublicKey.from_public_bytes(peer_pub_bytes)
+                my_priv = X25519PrivateKey.generate()
+                shared_z = my_priv.exchange(peer_pub)
+            except Exception:
+                return None
+            if not shared_z or shared_z == _ALL_ZERO_32:
+                return None
+            new_ep = self._derive_epoch_from_shared(expected_ep, shared_z)
+            self._install_new_epoch_locked(new_ep, activate_tx=True)
+            return expected_ep, my_priv.public_key().public_bytes_raw()
+
+    def complete_rekey_ack(self, ack_epoch: int, peer_pub_bytes: bytes) -> bool:
+        """Conclui oferta de rekey iniciada localmente ao receber o ACK do peer."""
+        if len(peer_pub_bytes) != 32 or peer_pub_bytes == _ALL_ZERO_32:
+            return False
+        with self._rekey_lock:
+            if self._pending_rekey_priv is None or self._pending_rekey_epoch is None:
+                return False
+            if (ack_epoch & 0xFF) != self._pending_rekey_epoch:
+                return False
+            try:
+                peer_pub = X25519PublicKey.from_public_bytes(peer_pub_bytes)
+                shared_z = self._pending_rekey_priv.exchange(peer_pub)
+            except Exception:
+                return False
+            if not shared_z or shared_z == _ALL_ZERO_32:
+                return False
+            new_ep = self._derive_epoch_from_shared(self._pending_rekey_epoch, shared_z)
+            self._pending_rekey_priv = None
+            self._pending_rekey_epoch = None
+            self._install_new_epoch_locked(new_ep, activate_tx=True)
+            return True
 
     def seal_packet(
         self,
@@ -234,10 +477,13 @@ class PacketCipher:
         ssrc: int,
         frame_id: int,
         seq_num: int,
+        epoch: Optional[_CipherEpoch] = None,
     ) -> bytes:
+        ep = epoch if epoch is not None else self._tx_epoch
         pt_byte = header_bytes[1] if len(header_bytes) >= 2 else 0
-        nonce = self._make_enc_nonce(ssrc, frame_id, seq_num, payload_type=pt_byte)
-        ct_and_tag = self._enc.encrypt(nonce, plaintext, header_bytes)
+        nonce = ep.make_enc_nonce(ssrc, frame_id, seq_num, payload_type=pt_byte)
+        ct_and_tag = ep.enc.encrypt(nonce, plaintext, header_bytes)
+        self._tx_sealed_count += 1
         return header_bytes + ct_and_tag
 
     def open_packet(
@@ -248,21 +494,35 @@ class PacketCipher:
         frame_id: int,
         seq_num: int,
         enforce_replay: bool = True,
+        key_epoch: Optional[int] = None,
     ) -> Optional[bytes]:
         pt_byte = header_bytes[1] if len(header_bytes) >= 2 else 0
-        nonce = self._make_dec_nonce(ssrc, frame_id, seq_num, payload_type=pt_byte)
+        eff_epoch = (
+            int(key_epoch) & 0xFF
+            if key_epoch is not None
+            else (header_bytes[3] if len(header_bytes) >= 4 else 0)
+        )
+        rx_entry = self._rx_epochs.get(eff_epoch)
+        if rx_entry is None:
+            return None
+        ep, expire_at = rx_entry
+        if expire_at > 0.0 and time.monotonic() > expire_at:
+            self._rx_epochs.pop(eff_epoch, None)
+            return None
+
+        nonce = ep.make_dec_nonce(ssrc, frame_id, seq_num, payload_type=pt_byte)
         try:
-            plaintext = self._dec.decrypt(nonce, ct_and_tag, header_bytes)
+            plaintext = ep.dec.decrypt(nonce, ct_and_tag, header_bytes)
         except Exception:
             return None
 
         if enforce_replay:
             stream_key = 0 if pt_byte in (0, 1) else pt_byte
-            with self._lock:
-                rw = self._replays.get(stream_key)
+            with ep.replay_lock:
+                rw = ep.replays.get(stream_key)
                 if rw is None:
-                    rw = ReplayWindow(size=self._replay_window_size)
-                    self._replays[stream_key] = rw
+                    rw = ReplayWindow(size=ep.replay_window_size)
+                    ep.replays[stream_key] = rw
                 if not rw.check_and_update(seq_num):
                     return None
         return plaintext
@@ -321,8 +581,11 @@ class PakeSession:
                 self.confirmed = True
                 self.confirmed_at_mono = ts
 
-    def build_syn(self) -> bytes:
-        return MAGIC_PAKE_SYN + self.tag + self.role.encode("ascii") + self.local_nonce + self.local_share
+    def build_syn(self, cookie: Optional[bytes] = None) -> bytes:
+        base = MAGIC_PAKE_SYN + self.tag + self.role.encode("ascii") + self.local_nonce + self.local_share
+        if cookie is not None and len(cookie) == 16:
+            return base + bytes(cookie)
+        return base
 
     def build_ack(self) -> Optional[bytes]:
         with self._lock:
@@ -361,7 +624,7 @@ class PakeSession:
 
         hkdf = HKDF(
             algorithm=hashes.SHA256(),
-            length=128,
+            length=160,
             salt=b"DAV-HKDF-SALT-v5",
             info=transcript,
         )
@@ -373,6 +636,7 @@ class PakeSession:
         conf_tx = okm[88:104]
         conf_rx = okm[104:120]
         sas_raw = okm[120:128]
+        chain_key = okm[128:160]
 
         self.peer_nonce = peer_nonce
         self.peer_share = peer_share
@@ -386,11 +650,12 @@ class PakeSession:
             "conf_tx": conf_tx,
             "conf_rx": conf_rx,
             "sas_code": self.sas_code,
+            "chain_key": chain_key,
         }
         if self.role == "S":
-            self.cipher = PacketCipher(key_tx, key_rx, salt_tx, salt_rx)
+            self.cipher = PacketCipher(key_tx, key_rx, salt_tx, salt_rx, chain_key=chain_key, role="S")
         else:
-            self.cipher = PacketCipher(key_rx, key_tx, salt_rx, salt_tx)
+            self.cipher = PacketCipher(key_rx, key_tx, salt_rx, salt_tx, chain_key=chain_key, role="R")
         return True
 
     def process_control(self, data: bytes) -> Tuple[bool, Optional[bytes], bool]:
@@ -405,7 +670,7 @@ class PakeSession:
         if time.monotonic() < self.lockout_until_mono:
             return False, None, False
 
-        is_syn = data.startswith(MAGIC_PAKE_SYN) and len(data) == 65
+        is_syn = data.startswith(MAGIC_PAKE_SYN) and len(data) in (65, 81)
         is_ack = data.startswith(MAGIC_PAKE_ACK) and len(data) == 81
         if not is_syn and not is_ack:
             return False, None, False

@@ -12,7 +12,7 @@ Especificacao Binaria do Cabecalho DA-V (32 bytes, !BBBBIIQIIHH):
   02: Flags (uint8:
         0x01=Keyframe/IDR, 0x02=Encrypted, 0x04=FEC Protected/Parity,
         0x08=LastFrag, 0x10=AEAD ChaCha20-Poly1305, 0x20=Audio LBRR, 0x40=PIR)
-  03: Reserved (uint8 = 0)
+  03: Key Epoch (uint8: 0..255 para rotacao HKDF/X25519; 0 em v5.3)
   04: Sequence Number (uint32)
   08: SSRC Stream Identifier (uint32 = 0xDA0001)
   12: Timestamp Microseconds (uint64)
@@ -73,6 +73,7 @@ class HeaderData(NamedTuple):
     payload_len: int
     frag_idx: int
     frag_tot: int
+    key_epoch: int = 0
 
     @property
     def is_keyframe(self) -> bool:
@@ -121,20 +122,23 @@ def pack_datagram(
     ts_us: int = 0,
     aead_cipher: Optional[PacketCipher] = None,
     key_vector: Optional[np.ndarray] = None,
+    epoch_snapshot: Optional[object] = None,
 ) -> bytes:
     """Empacota e autentica um unico datagrama DA-V (Video, FEC, Audio ou Controle)."""
     chunk_len = len(payload)
     eff_ts = ts_us if ts_us > 0 else int(time.time_ns() // 1000)
 
     if aead_cipher is not None:
+        ep = epoch_snapshot if epoch_snapshot is not None else aead_cipher.active_tx_epoch()
+        ep_id = int(getattr(ep, "epoch_id", 0)) & 0xFF
         eff_flags = flags | FLAG_ENCRYPTED | FLAG_AEAD_CHACHA20
         header = struct.pack(
             DAV_HEADER_FORMAT,
-            1, payload_type, eff_flags, 0,
+            1, payload_type, eff_flags, ep_id,
             seq_num, DAV_SSRC, eff_ts,
             frame_id, chunk_len, frag_idx, frag_tot,
         )
-        return aead_cipher.seal_packet(header, payload, DAV_SSRC, frame_id, seq_num)
+        return aead_cipher.seal_packet(header, payload, DAV_SSRC, frame_id, seq_num, epoch=ep)
 
     if key_vector is not None and chunk_len > 0:
         eff_flags = flags | FLAG_ENCRYPTED
@@ -185,6 +189,7 @@ def pack_frame(
     seq = start_seq
 
     if aead_cipher is not None:
+        ep = aead_cipher.active_tx_epoch()
         for frag_idx, chunk in enumerate(chunks):
             seq += 1
             pkt_flags = base_flags | (FLAG_LAST_FRAG if frag_idx == frag_count - 1 else 0)
@@ -199,6 +204,7 @@ def pack_frame(
                     flags=pkt_flags,
                     ts_us=eff_ts,
                     aead_cipher=aead_cipher,
+                    epoch_snapshot=ep,
                 )
             )
         return packets, seq
@@ -249,6 +255,7 @@ def unpack_header(data: bytes) -> Optional[HeaderData]:
     version = unpacked[0]
     payload_type = unpacked[1]
     flags = unpacked[2]
+    key_epoch = unpacked[3]
     seq_num = unpacked[4]
     ssrc = unpacked[5]
     timestamp_us = unpacked[6]
@@ -278,6 +285,7 @@ def unpack_header(data: bytes) -> Optional[HeaderData]:
         payload_len=payload_len,
         frag_idx=frag_idx,
         frag_tot=frag_tot,
+        key_epoch=key_epoch,
     )
 
 
@@ -286,14 +294,18 @@ def unpack_and_decrypt(
     aead_cipher: Optional[PacketCipher] = None,
     key_vector: Optional[np.ndarray] = None,
     enforce_replay: bool = True,
+    require_aead: bool = False,
 ) -> Optional[Tuple[HeaderData, bytes]]:
     """
     Faz parsing e verificacao criptografica integral do datagrama (Fail-Closed).
-    Quando `aead_cipher` e fornecido, exige obrigatoriamente `FLAG_AEAD` e tag Poly1305 valida,
-    rejeitando qualquer tentativa de downgrade para texto claro (`flags=0`) ou XOR legado.
+    Quando `aead_cipher` e fornecido ou `require_aead=True`, exige obrigatoriamente
+    `FLAG_AEAD` e tag Poly1305 valida, rejeitando qualquer downgrade para texto claro ou XOR.
     """
     hdr = unpack_header(data)
     if hdr is None:
+        return None
+
+    if require_aead and aead_cipher is None:
         return None
 
     if aead_cipher is not None:
@@ -305,7 +317,13 @@ def unpack_and_decrypt(
         aad = data[:DAV_HEADER_SIZE]
         ct_and_tag = data[DAV_HEADER_SIZE : DAV_HEADER_SIZE + hdr.payload_len + DAV_AEAD_TAG_SIZE]
         pt = aead_cipher.open_packet(
-            aad, ct_and_tag, hdr.ssrc, hdr.frame_id, hdr.seq_num, enforce_replay=enforce_replay
+            aad,
+            ct_and_tag,
+            hdr.ssrc,
+            hdr.frame_id,
+            hdr.seq_num,
+            enforce_replay=enforce_replay,
+            key_epoch=hdr.key_epoch,
         )
         if pt is None:
             return None

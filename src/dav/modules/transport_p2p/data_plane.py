@@ -13,18 +13,25 @@ Fonte unica de verdade compartilhada entre `StreamEngineService` e os workers de
 from __future__ import annotations
 
 import collections
+import hashlib
+import hmac
 import json
+import os
 import socket
+import struct
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from src.dav.modules.transport_p2p.crypto_pake import (
     MAGIC_PAKE_ACK,
+    MAGIC_PAKE_COOKIE,
     MAGIC_PAKE_SYN,
     PakeSession,
+    StatelessCookieManager,
 )
 from src.dav.modules.transport_p2p.dualstack import (
+    DAV_RELAY_MTU,
     create_dualstack_udp_socket,
     effective_mtu_for_ip,
     sendto_dualstack,
@@ -61,10 +68,116 @@ from src.dav.modules.transport_p2p.sqp_controller import (
 
 MAGIC_SALT_REQ = b"DAV_SALT_REQ0"
 MAGIC_SALT_RSP = b"DAV_SALT_RSP0"
+MAGIC_SALT_REQ1 = b"DAV_SALT_REQ1"
+MAGIC_SALT_RSP1 = b"DAV_SALT_RSP1"
+
+# Sub-mensagens de controle autenticadas sobre PT_CONTROL (ChaCha20-Poly1305 AEAD)
+MAGIC_CTRL_HB = b"DAV_HB1\x00"          # 8B magic + 8B uint64 ts_us
+MAGIC_CTRL_PLI = b"DAV_PLI1"            # 8B magic + 4B uint32 last_frame_id
+MAGIC_CTRL_REKEY_OFFER = b"DAV_RK1O"    # 8B magic + 1B epoch_id + 32B X25519 pubkey
+MAGIC_CTRL_REKEY_ACK = b"DAV_RK1A"      # 8B magic + 1B epoch_id + 32B X25519 pubkey
+
+
+def _norm_host_id_for_probe(host_id: str) -> str:
+    return "".join(ch for ch in str(host_id or "") if ch.isalnum()).upper()
+
+
+class SaltProbeRateLimiter:
+    """Rate limiter por IP de origem (padrao 5 req/min) para sondas DAV_SALT_REQ1."""
+
+    def __init__(self, max_per_window: int = 5, window_sec: float = 60.0, max_tracked_ips: int = 1024):
+        self._max = max(1, int(max_per_window))
+        self._window = max(1.0, float(window_sec))
+        self._max_ips = max(64, int(max_tracked_ips))
+        self._buckets: Dict[str, Deque[float]] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def allow(self, src_ip: str, now_mono: Optional[float] = None) -> bool:
+        ip_k = str(src_ip or "").strip() or "unknown"
+        now = now_mono if now_mono is not None else time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            dq = self._buckets.get(ip_k)
+            if dq is None:
+                while len(self._buckets) >= self._max_ips:
+                    self._buckets.popitem(last=False)
+                dq = collections.deque()
+                self._buckets[ip_k] = dq
+            else:
+                self._buckets.move_to_end(ip_k)
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self._max:
+                return False
+            dq.append(now)
+            return True
+
+
+def build_salt_probe_request_v1(expected_host_id: str, nonce: Optional[bytes] = None) -> Tuple[bytes, bytes]:
+    """
+    Constroi sonda autenticada `DAV_SALT_REQ1` (45 B):
+    `13B magic + 16B nonce + 16B HMAC-SHA256(norm_host_id, "DAV-SALT-PROBE-V1|" || nonce)[:16]`.
+    Impede enumeracao cega de `host_id` e reflexao UDP em hosts escaneados.
+    """
+    clean_id = _norm_host_id_for_probe(expected_host_id)
+    if not clean_id:
+        raise ValueError("expected_host_id obrigatorio para DAV_SALT_REQ1.")
+    n_bytes = bytes(nonce) if (nonce is not None and len(nonce) == 16) else os.urandom(16)
+    tag = hmac.new(clean_id.encode("utf-8"), b"DAV-SALT-PROBE-V1|" + n_bytes, hashlib.sha256).digest()[:16]
+    return MAGIC_SALT_REQ1 + n_bytes + tag, n_bytes
+
+
+def verify_salt_probe_request_v1(raw_pkt: bytes, host_id: str) -> Optional[bytes]:
+    """Valida `DAV_SALT_REQ1` contra o `host_id` local. Retorna `nonce` (16B) se valido."""
+    if not raw_pkt or len(raw_pkt) != (len(MAGIC_SALT_REQ1) + 32) or not raw_pkt.startswith(MAGIC_SALT_REQ1):
+        return None
+    clean_id = _norm_host_id_for_probe(host_id)
+    if not clean_id:
+        return None
+    n_bytes = raw_pkt[len(MAGIC_SALT_REQ1) : len(MAGIC_SALT_REQ1) + 16]
+    recv_tag = raw_pkt[len(MAGIC_SALT_REQ1) + 16 :]
+    expected_tag = hmac.new(clean_id.encode("utf-8"), b"DAV-SALT-PROBE-V1|" + n_bytes, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(recv_tag, expected_tag):
+        return None
+    return n_bytes
+
+
+def build_salt_probe_response_v1(mode: str, auth_salt: str, nonce: bytes) -> bytes:
+    """Resposta `DAV_SALT_RSP1` autenticada pelo nonce da sonda — nunca ecoa `host_id`."""
+    payload = {
+        "mode": "unattended" if str(mode).lower() == "unattended" else "ephemeral",
+        "nonce": bytes(nonce[:16]).hex(),
+    }
+    if payload["mode"] == "unattended" and auth_salt:
+        payload["auth_salt"] = str(auth_salt).strip().lower()
+    return MAGIC_SALT_RSP1 + json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def parse_salt_probe_response_v1(
+    raw_pkt: bytes,
+    expected_nonce: Optional[bytes] = None,
+) -> Optional[Dict[str, str]]:
+    """Decodifica `DAV_SALT_RSP1` validando o nonce ecoado contra replay/spoofing."""
+    if not raw_pkt or not raw_pkt.startswith(MAGIC_SALT_RSP1):
+        return None
+    try:
+        data = json.loads(raw_pkt[len(MAGIC_SALT_RSP1) :].decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        rsp_nonce = str(data.get("nonce", "")).strip().lower()
+        if expected_nonce is not None and not hmac.compare_digest(rsp_nonce, bytes(expected_nonce).hex()):
+            return None
+        return {
+            "mode": str(data.get("mode", "ephemeral")),
+            "auth_salt": str(data.get("auth_salt", "")),
+            "nonce": rsp_nonce,
+        }
+    except Exception:
+        return None
 
 
 def build_salt_probe_response(mode: str, host_id: str = "", auth_salt: str = "") -> bytes:
-    """Constroi resposta publica pre-PAKE contendo apenas `mode`, `host_id` e `auth_salt`."""
+    """Constroi resposta publica pre-PAKE contendo apenas `mode`, `host_id` e `auth_salt` (compat v0)."""
     payload = {
         "mode": "unattended" if str(mode).lower() == "unattended" else "ephemeral",
         "host_id": str(host_id or ""),
@@ -91,15 +204,27 @@ def parse_salt_probe_response(raw_pkt: bytes) -> Optional[Dict[str, str]]:
         return None
 
 
-def query_direct_endpoint_mode(host: str, port: int, timeout_sec: float = 0.8) -> Optional[Dict[str, str]]:
-    """Sonda um Host IPv4/IPv6 direto via UDP (`DAV_SALT_REQ0`) antes do PAKE para saber se requer senha."""
+def query_direct_endpoint_mode(
+    host: str,
+    port: int,
+    timeout_sec: float = 0.8,
+    expected_host_id: str = "",
+) -> Optional[Dict[str, str]]:
+    """
+    Sonda um Host IPv4/IPv6 direto via UDP autenticado (`DAV_SALT_REQ1`) usando o `expected_host_id`
+    conhecido pelo cliente. Sem `expected_host_id`, nao dispara sonda aberta (previne enumeracao).
+    """
+    clean_id = _norm_host_id_for_probe(expected_host_id)
+    if not clean_id:
+        return None
     try:
+        req_pkt, nonce = build_salt_probe_request_v1(clean_id)
         sock = create_dualstack_udp_socket(bind_port=0)
     except Exception:
         return None
     try:
         sock.settimeout(max(0.2, float(timeout_sec)))
-        sendto_dualstack(sock, MAGIC_SALT_REQ, str(host).strip(), int(port))
+        sendto_dualstack(sock, req_pkt, str(host).strip(), int(port))
         deadline = time.monotonic() + max(0.2, float(timeout_sec))
         while time.monotonic() < deadline:
             try:
@@ -108,9 +233,10 @@ def query_direct_endpoint_mode(host: str, port: int, timeout_sec: float = 0.8) -
                 break
             except OSError:
                 break
-            parsed = parse_salt_probe_response(raw)
-            if parsed is not None:
-                return parsed
+            parsed_v1 = parse_salt_probe_response_v1(raw, expected_nonce=nonce)
+            if parsed_v1 is not None:
+                parsed_v1["host_id"] = str(expected_host_id).strip()
+                return parsed_v1
         return None
     finally:
         try:
@@ -138,11 +264,13 @@ class DataPlaneSender:
 
         self._video_seq = 0
         self._audio_seq = 0
+        self._ctrl_seq = 0
         self._ws_seq = 0
         self._seq_lock = threading.Lock()
         self._video_frame_id = 0
         self._audio_frame_id = 0
         self._ws_frame_id = 0
+        self._last_rekey_offer_mono = 0.0
         self.fec_shards_sent = 0
         self.last_fec_parity_m = 0
 
@@ -156,27 +284,83 @@ class DataPlaneSender:
             self._audio_seq += 1
             return self._audio_seq
 
+    def _next_ctrl_seq(self) -> int:
+        with self._seq_lock:
+            self._ctrl_seq += 1
+            return self._ctrl_seq
+
     def _next_ws_seq(self) -> int:
         with self._seq_lock:
             self._ws_seq += 1
             return self._ws_seq
 
-    def set_target_mtu_for_ip(self, target_ip: str) -> int:
-        """Ajusta MTU dinamicamente (`1180 B` em IPv6 <= 1280 RFC 8200; `1300 B` em IPv4)."""
-        self.max_chunk = effective_mtu_for_ip(target_ip)
+    def set_target_mtu_for_ip(self, target_ip: str, use_relay: bool = False) -> int:
+        """Ajusta MTU dinamicamente (`1150 B` em Relay ou IPv6 <= 1280 RFC 8200; `1300 B` em IPv4 direto)."""
+        self.max_chunk = effective_mtu_for_ip(target_ip, use_relay=use_relay)
         return self.max_chunk
 
-    def build_pake_syn(self) -> bytes:
-        return self.pake.build_syn()
+    def build_pake_syn(self, cookie: Optional[bytes] = None) -> bytes:
+        return self.pake.build_syn(cookie=cookie)
 
     def build_pake_ack(self) -> Optional[bytes]:
         return self.pake.build_ack()
+
+    def build_heartbeat_datagram(self) -> Optional[bytes]:
+        """Constroi heartbeat leve PT_CONTROL (`DAV_HB1`, 16B plaintext) autenticado via AEAD."""
+        cipher = self.pake.cipher
+        if cipher is None or not self.pake.confirmed:
+            return None
+        epoch_snap = cipher.active_tx_epoch()
+        seq = self._next_ctrl_seq()
+        payload = MAGIC_CTRL_HB + struct.pack("!Q", int(time.time_ns() // 1000))
+        return pack_datagram(
+            PT_CONTROL,
+            payload,
+            frame_id=seq,
+            seq_num=seq,
+            frag_idx=0,
+            frag_tot=1,
+            flags=0,
+            aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
+        )
+
+    def maybe_initiate_rekey(self, force: bool = False) -> Optional[bytes]:
+        """
+        Verifica se a epoca AEAD atual atingiu o limite (`30 min` ou `2^26` pacotes) e gera
+        oferta X25519+HKDF (`DAV_RK1O`) autenticada na epoca vigente.
+        """
+        cipher = self.pake.cipher
+        if cipher is None or not self.pake.confirmed:
+            return None
+        now = time.monotonic()
+        if not force:
+            if not cipher.needs_rekey(now_mono=now):
+                return None
+            if (now - self._last_rekey_offer_mono) < 10.0:
+                return None
+        self._last_rekey_offer_mono = now
+        epoch_snap = cipher.active_tx_epoch()
+        next_epoch, pub_b = cipher.create_rekey_offer()
+        seq = self._next_ctrl_seq()
+        payload = MAGIC_CTRL_REKEY_OFFER + bytes([next_epoch & 0xFF]) + pub_b
+        return pack_datagram(
+            PT_CONTROL,
+            payload,
+            frame_id=seq,
+            seq_num=seq,
+            frag_idx=0,
+            frag_tot=1,
+            flags=0,
+            aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
+        )
 
     def handle_incoming_packet(self, pkt: bytes) -> Tuple[str, Optional[bytes]]:
         """
         Trata pacotes de controle e area de trabalho recebidos pelo Transmissor:
         - Handshake PAKE (`SYN2`/`ACK2`)
-        - Pacote AEAD `PT_CONTROL` (`DAV_SQP1` SQP_ACK)
+        - Pacote AEAD `PT_CONTROL` (`DAV_SQP1` SQP_ACK, `DAV_HB1`, `DAV_PLI1`, `DAV_RK1O`/`DAV_RK1A`)
         - Pacote AEAD `PT_INPUT` (24B HID input)
         - Pacote AEAD `PT_WORKSPACE` (ARQ / Clipboard / Arquivos / PTY)
         Retorna (evento, payload_ou_resposta_opcional).
@@ -193,7 +377,7 @@ class DataPlaneSender:
 
         cipher = self.pake.cipher
         if cipher is not None and self.pake.confirmed:
-            opened = unpack_and_decrypt(pkt, aead_cipher=cipher, enforce_replay=True)
+            opened = unpack_and_decrypt(pkt, aead_cipher=cipher, enforce_replay=True, require_aead=True)
             if opened is not None:
                 hdr, plaintext = opened
                 # Renova timestamp apenas apos autenticacao AEAD ChaCha20-Poly1305 valida
@@ -203,6 +387,38 @@ class DataPlaneSender:
                 if hdr.payload_type == PT_WORKSPACE:
                     return "workspace_msg", plaintext
                 if hdr.payload_type == PT_CONTROL:
+                    if plaintext.startswith(MAGIC_CTRL_HB):
+                        return "heartbeat", None
+                    if plaintext.startswith(MAGIC_CTRL_PLI):
+                        return "pli", plaintext[len(MAGIC_CTRL_PLI) :]
+                    if plaintext.startswith(MAGIC_CTRL_REKEY_ACK) and len(plaintext) == 41:
+                        ack_ep = plaintext[8]
+                        peer_pub = plaintext[9:41]
+                        if cipher.complete_rekey_ack(ack_ep, peer_pub):
+                            return "rekey_completed", None
+                        return "ignored", None
+                    if plaintext.startswith(MAGIC_CTRL_REKEY_OFFER) and len(plaintext) == 41:
+                        off_ep = plaintext[8]
+                        peer_pub = plaintext[9:41]
+                        reply_epoch = cipher.active_tx_epoch()
+                        accepted = cipher.accept_rekey_offer(off_ep, peer_pub)
+                        if accepted is not None:
+                            new_ep_id, my_pub = accepted
+                            seq = self._next_ctrl_seq()
+                            ack_payload = MAGIC_CTRL_REKEY_ACK + bytes([new_ep_id & 0xFF]) + my_pub
+                            ack_pkt = pack_datagram(
+                                PT_CONTROL,
+                                ack_payload,
+                                frame_id=seq,
+                                seq_num=seq,
+                                frag_idx=0,
+                                frag_tot=1,
+                                flags=0,
+                                aead_cipher=cipher,
+                                epoch_snapshot=reply_epoch,
+                            )
+                            return "rekey_ack", ack_pkt
+                        return "ignored", None
                     sqp_ack = SqpAckData.unpack(plaintext)
                     if sqp_ack is not None:
                         self.sqp.on_sqp_ack(sqp_ack)
@@ -214,6 +430,7 @@ class DataPlaneSender:
         cipher = self.pake.cipher
         if cipher is None or not self.pake.confirmed or not ws_bytes:
             return False
+        epoch_snap = cipher.active_tx_epoch()
         with self._seq_lock:
             self._ws_frame_id += 1
             eff_fid = frame_id if frame_id > 0 else self._ws_frame_id
@@ -228,6 +445,7 @@ class DataPlaneSender:
             frag_tot=1,
             flags=0,
             aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
         )
         self.pacer.enqueue_high_priority(pkt)
         self.pacer.flush_high_priority()
@@ -242,6 +460,7 @@ class DataPlaneSender:
         if cipher is None or not self.pake.confirmed or not encoded_audio:
             return False
 
+        epoch_snap = cipher.active_tx_epoch()
         self._audio_frame_id += 1
         seq = self._next_audio_seq()
         flags = 0x20 if is_lbrr else 0
@@ -254,6 +473,7 @@ class DataPlaneSender:
             frag_tot=1,
             flags=flags,
             aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
         )
         self.pacer.enqueue_high_priority(pkt)
         self.pacer.flush_high_priority()
@@ -269,13 +489,16 @@ class DataPlaneSender:
     ) -> Tuple[int, int, int]:
         """
         Fragmenta o quadro comprimido, gera paridade FEC adaptativa em GF(2^8),
-        aplica ChaCha20-Poly1305 AEAD por pacote e despacha via MicroPacer.
+        aplica ChaCha20-Poly1305 AEAD com snapshot `_CipherEpoch` imutavel por quadro
+        (zero lock por pacote) e despacha via MicroPacer.
         Retorna `(packets_sent, bytes_sent, fec_parity_count)`.
         """
         cipher = self.pake.cipher
         if cipher is None or not self.pake.confirmed or not compressed_payload:
             return 0, 0, 0
 
+        # Snapshot imutavel capturado uma unica vez para todos os fragmentos e FEC do quadro
+        epoch_snap = cipher.active_tx_epoch()
         self._video_frame_id += 1
         frame_id = self._video_frame_id
         ts_us = int(time.time_ns() // 1000)
@@ -310,6 +533,7 @@ class DataPlaneSender:
                     flags=pkt_flags,
                     ts_us=ts_us,
                     aead_cipher=cipher,
+                    epoch_snapshot=epoch_snap,
                 )
             )
 
@@ -328,6 +552,7 @@ class DataPlaneSender:
                         flags=FLAG_FEC | (FLAG_KEYFRAME if is_keyframe else 0),
                         ts_us=ts_us,
                         aead_cipher=cipher,
+                        epoch_snapshot=epoch_snap,
                     )
                 )
             self.fec_shards_sent += len(parity_payloads)
@@ -371,18 +596,66 @@ class DataPlaneReceiver:
         self.latest_latency_ms: float = 0.0
         self.has_seen_keyframe = False
         self._last_completed_frame_id: int = 0
+        self._last_cookie: Optional[bytes] = None
 
-    def build_pake_syn(self) -> bytes:
-        return self.pake.build_syn()
+    def build_pake_syn(self, cookie: Optional[bytes] = None) -> bytes:
+        eff_cookie = cookie if cookie is not None else self._last_cookie
+        return self.pake.build_syn(cookie=eff_cookie)
 
     def build_pake_ack(self) -> Optional[bytes]:
         return self.pake.build_ack()
+
+    def build_heartbeat_datagram(self) -> Optional[bytes]:
+        """Constroi heartbeat leve PT_CONTROL (`DAV_HB1`) autenticado via AEAD."""
+        cipher = self.pake.cipher
+        if cipher is None:
+            return None
+        epoch_snap = cipher.active_tx_epoch()
+        with self._tx_lock:
+            self._ack_seq += 1
+            seq = self._ack_seq
+        payload = MAGIC_CTRL_HB + struct.pack("!Q", int(time.time_ns() // 1000))
+        return pack_datagram(
+            PT_CONTROL,
+            payload,
+            frame_id=seq,
+            seq_num=seq,
+            frag_idx=0,
+            frag_tot=1,
+            flags=0,
+            aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
+        )
+
+    def build_pli_datagram(self, last_frame_id: int = 0) -> Optional[bytes]:
+        """Constroi pedido de recuperacao IDR (`DAV_PLI1`) autenticado em PT_CONTROL AEAD."""
+        cipher = self.pake.cipher
+        if cipher is None:
+            return None
+        epoch_snap = cipher.active_tx_epoch()
+        with self._tx_lock:
+            self._ack_seq += 1
+            seq = self._ack_seq
+        eff_fid = last_frame_id if last_frame_id > 0 else self._last_completed_frame_id
+        payload = MAGIC_CTRL_PLI + struct.pack("!I", eff_fid & 0xFFFFFFFF)
+        return pack_datagram(
+            PT_CONTROL,
+            payload,
+            frame_id=eff_fid,
+            seq_num=seq,
+            frag_idx=0,
+            frag_tot=1,
+            flags=0,
+            aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
+        )
 
     def build_input_datagram(self, input_bytes: bytes, event_id: int = 0) -> Optional[bytes]:
         """Constroi datagrama PT_INPUT autenticado via AEAD (thread-safe)."""
         cipher = self.pake.cipher
         if cipher is None or not input_bytes:
             return None
+        epoch_snap = cipher.active_tx_epoch()
         with self._tx_lock:
             self._input_seq += 1
             seq = self._input_seq
@@ -396,6 +669,7 @@ class DataPlaneReceiver:
             frag_tot=1,
             flags=0,
             aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
         )
 
     def build_workspace_datagram(self, ws_bytes: bytes, msg_id: int = 0) -> Optional[bytes]:
@@ -403,6 +677,7 @@ class DataPlaneReceiver:
         cipher = self.pake.cipher
         if cipher is None or not ws_bytes:
             return None
+        epoch_snap = cipher.active_tx_epoch()
         with self._tx_lock:
             self._ws_seq += 1
             seq = self._ws_seq
@@ -416,6 +691,7 @@ class DataPlaneReceiver:
             frag_tot=1,
             flags=0,
             aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
         )
 
     def _mark_completed(self, frame_id: int) -> None:
@@ -429,6 +705,7 @@ class DataPlaneReceiver:
         cipher = self.pake.cipher
         if cipher is None:
             return None
+        epoch_snap = cipher.active_tx_epoch()
         with self._tx_lock:
             self._ack_seq += 1
             seq = self._ack_seq
@@ -441,6 +718,7 @@ class DataPlaneReceiver:
             frag_tot=1,
             flags=0,
             aead_cipher=cipher,
+            epoch_snapshot=epoch_snap,
         )
 
     def process_packet(
@@ -450,8 +728,9 @@ class DataPlaneReceiver:
         """
         Processa datagrama recebido da rede.
         Retorna dicionario com resultado estruturado:
-          kind: "pake" | "video_frame" | "audio_frame" | "fragment" | "ignored"
+          kind: "pake" | "pake_cookie" | "heartbeat" | "rekey" | "video_frame" | "audio_frame" | "fragment" | "ignored"
           reply_pake: bytes | None
+          rekey_reply: bytes | None
           newly_confirmed: bool
           sqp_ack_pkt: bytes | None
           need_pli: bool
@@ -465,6 +744,7 @@ class DataPlaneReceiver:
         res: Dict[str, Any] = {
             "kind": "ignored",
             "reply_pake": None,
+            "rekey_reply": None,
             "newly_confirmed": False,
             "sqp_ack_pkt": None,
             "need_pli": False,
@@ -475,7 +755,20 @@ class DataPlaneReceiver:
             "audio_frame_id": 0,
             "audio_lbrr": False,
             "workspace_payload": None,
+            "heartbeat": False,
+            "pake_cookie": None,
         }
+
+        if raw_pkt.startswith(MAGIC_PAKE_COOKIE):
+            parsed_ck = StatelessCookieManager.parse_cookie_challenge(raw_pkt)
+            if parsed_ck is not None:
+                c_nonce, cookie = parsed_ck
+                if hmac.compare_digest(c_nonce, self.pake.local_nonce):
+                    self._last_cookie = cookie
+                    res["kind"] = "pake_cookie"
+                    res["pake_cookie"] = cookie
+                    res["reply_pake"] = self.pake.build_syn(cookie=cookie)
+            return res
 
         if raw_pkt.startswith(MAGIC_PAKE_SYN) or raw_pkt.startswith(MAGIC_PAKE_ACK):
             valid, reply_ack, newly_confirmed = self.pake.process_control(raw_pkt)
@@ -489,7 +782,7 @@ class DataPlaneReceiver:
         if cipher is None:
             return res
 
-        opened = unpack_and_decrypt(raw_pkt, aead_cipher=cipher, enforce_replay=True)
+        opened = unpack_and_decrypt(raw_pkt, aead_cipher=cipher, enforce_replay=True, require_aead=True)
         if opened is None:
             self.auth_failures += 1
             return res
@@ -499,6 +792,43 @@ class DataPlaneReceiver:
         self.pake.mark_valid_rx()
         if not was_confirmed:
             res["newly_confirmed"] = True
+
+        if hdr.payload_type == PT_CONTROL:
+            if plaintext.startswith(MAGIC_CTRL_HB):
+                res["kind"] = "heartbeat"
+                res["heartbeat"] = True
+                return res
+            if plaintext.startswith(MAGIC_CTRL_REKEY_OFFER) and len(plaintext) == 41:
+                off_ep = plaintext[8]
+                peer_pub = plaintext[9:41]
+                reply_epoch = cipher.active_tx_epoch()
+                accepted = cipher.accept_rekey_offer(off_ep, peer_pub)
+                if accepted is not None:
+                    new_ep_id, my_pub = accepted
+                    with self._tx_lock:
+                        self._ack_seq += 1
+                        seq = self._ack_seq
+                    ack_payload = MAGIC_CTRL_REKEY_ACK + bytes([new_ep_id & 0xFF]) + my_pub
+                    res["kind"] = "rekey"
+                    res["rekey_reply"] = pack_datagram(
+                        PT_CONTROL,
+                        ack_payload,
+                        frame_id=seq,
+                        seq_num=seq,
+                        frag_idx=0,
+                        frag_tot=1,
+                        flags=0,
+                        aead_cipher=cipher,
+                        epoch_snapshot=reply_epoch,
+                    )
+                return res
+            if plaintext.startswith(MAGIC_CTRL_REKEY_ACK) and len(plaintext) == 41:
+                ack_ep = plaintext[8]
+                peer_pub = plaintext[9:41]
+                if cipher.complete_rekey_ack(ack_ep, peer_pub):
+                    res["kind"] = "rekey"
+                return res
+            return res
 
         if hdr.payload_type == PT_AUDIO:
             res["kind"] = "audio_frame"

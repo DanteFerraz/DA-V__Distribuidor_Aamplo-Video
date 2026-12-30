@@ -1,4 +1,4 @@
-# scripts/build_windows.ps1
+﻿# scripts/build_windows.ps1
 # Script de Compilação Local de Build e Instalador — DA-V v5.0.0
 # Autor: Dante Ferraz (MonoTech)
 
@@ -33,6 +33,8 @@ py -3.13 -m PyInstaller --noconfirm --clean --onedir --windowed `
   --hidden-import scripts.dav_sender_worker `
   --hidden-import scripts.dav_client `
   --hidden-import src.signaling.server.dav_rendezvous `
+  --hidden-import src.signaling.server.dav_sde_exporter `
+  --hidden-import src.dav.modules.transport_p2p.presence_agent `
   --hidden-import src.capture.linux_wayland_portal `
   --hidden-import mss `
   --hidden-import aiohttp `

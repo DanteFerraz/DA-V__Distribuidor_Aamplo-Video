@@ -86,6 +86,8 @@ QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" pyinstaller --noconfirm --clean 
     --hidden-import scripts.dav_sender_worker \
     --hidden-import scripts.dav_client \
     --hidden-import src.signaling.server.dav_rendezvous \
+    --hidden-import src.signaling.server.dav_sde_exporter \
+    --hidden-import src.dav.modules.transport_p2p.presence_agent \
     --hidden-import src.capture.linux_wayland_portal \
     --hidden-import mss \
     --hidden-import aiohttp \

@@ -32,8 +32,10 @@ from src.dav.modules.remote_desktop.workspace_agent import WorkspaceAgent
 from src.dav.modules.telemetry.stage_probe import probe_send
 from src.dav.modules.transport_p2p.blind_relay import (
     MAGIC_RLY2,
+    MAGIC_RLY3,
+    RelayPacketFramer,
+    normalize_pin,
     unwrap_relay_packet,
-    wrap_relay_packet,
 )
 from src.dav.modules.transport_p2p.candidates import is_lan_address
 from src.dav.modules.transport_p2p.data_plane import DataPlaneReceiver
@@ -46,7 +48,7 @@ from src.dav.modules.transport_p2p.dualstack import (
     sendto_dualstack,
 )
 from src.dav.modules.transport_p2p.http_tunnel_relay import HttpTunnelRelayClient
-from src.dav.modules.transport_p2p.packetizer import MAGIC_ACK, MAGIC_PLI, MAGIC_RLY, MAGIC_SYN
+from src.dav.modules.transport_p2p.packetizer import MAGIC_RLY
 from src.dav.modules.universal_input.gamepad_capturer import BaseGamepadBackend, UniversalGamepadCapturer
 from src.dav.modules.universal_input.keyboard_translator import detect_local_keyboard_profile
 from src.dav.modules.universal_input.models import (
@@ -83,16 +85,33 @@ class ReceiverWorker:
         on_rumble_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         gamepad_backend: Optional[BaseGamepadBackend] = None,
         enable_gamepad_capture: bool = True,
+        routing_pin: str = "",
+        relay_proto: int = 3,
+        relay_canonical_host: str = "",
+        on_peer_bye_http: Optional[Callable[[], None]] = None,
     ):
         self.sock = sock
         self.decoder = decoder
         self.pin = pin
-        self.clean_pin = pin.replace("-", "").replace(" ", "").strip()
+        # Separacao estrita D1-A: `routing_pin` vai ao Rendezvous/Relay; `pin` fica local no PAKE
+        self.routing_pin = normalize_pin(routing_pin or pin)
+        self.clean_pin = self.routing_pin
         self.candidates = list(candidates or [])
         self.relay_addr = (canonicalize_ip(relay_addr[0]), int(relay_addr[1])) if relay_addr else None
         self.relay_token: str = str(relay_token or "").strip()
+        self.relay_proto: int = 3 if int(relay_proto or 3) >= 3 else 2
+        self._relay_canonical_host: str = str(relay_canonical_host or "").strip()
+        self._relay_framer = RelayPacketFramer(
+            self.routing_pin,
+            b"R",
+            relay_token=self.relay_token,
+            proto_level=self.relay_proto,
+        )
+        self._on_peer_bye_http = on_peer_bye_http
         self.relay_http_base_url: Optional[str] = relay_http_base_url or (
-            f"http://{format_url_host(self.relay_addr[0])}" if self.relay_addr else None
+            f"https://{format_url_host(self._relay_canonical_host)}"
+            if self._relay_canonical_host
+            else (f"http://{format_url_host(self.relay_addr[0])}" if self.relay_addr else None)
         )
         self._http_relay: Optional[HttpTunnelRelayClient] = None
         self._http_rx_queue: Deque[bytes] = collections.deque(maxlen=512)
@@ -193,8 +212,14 @@ class ReceiverWorker:
                 bye_frame = self.workspace_agent.channel.send_unreliable(WsMsgType.PEER_BYE, b"bye")
                 bye_dgram = self.dp.build_workspace_datagram(bye_frame)
                 if bye_dgram:
-                    self._send_to_sender(bye_dgram)
-                    self._send_to_sender(bye_dgram)
+                    for _ in range(3):
+                        self._send_to_sender(bye_dgram)
+                        time.sleep(0.005)
+            except Exception:
+                pass
+        if self._on_peer_bye_http is not None:
+            try:
+                self._on_peer_bye_http()
             except Exception:
                 pass
         self._running = False
@@ -311,6 +336,15 @@ class ReceiverWorker:
             self.relay_addr = (r_host, int(relay_info["port"]))
             if relay_info.get("token"):
                 self.relay_token = str(relay_info["token"]).strip()
+            if relay_info.get("proto"):
+                self.relay_proto = 3 if int(relay_info["proto"]) >= 3 else 2
+            if relay_info.get("canonical_host"):
+                self._relay_canonical_host = str(relay_info["canonical_host"]).strip()
+            self._relay_framer.update(
+                routing_pin=self.routing_pin,
+                relay_token=self.relay_token,
+                proto_level=self.relay_proto,
+            )
             if relay_info.get("http_base_url"):
                 self.relay_http_base_url = str(relay_info["http_base_url"])
             elif not self.relay_http_base_url:
@@ -318,7 +352,7 @@ class ReceiverWorker:
         self._send_punch_burst()
 
     def _start_http_relay_if_needed(self) -> None:
-        if self._http_relay is not None or not self.relay_http_base_url or not self.clean_pin:
+        if self._http_relay is not None or not self.relay_http_base_url or not self.routing_pin:
             return
 
         def _on_http_pkt(raw_pkt: bytes) -> None:
@@ -331,16 +365,24 @@ class ReceiverWorker:
                     self._http_relay.send_datagram(self.dp.build_pake_syn())
                 if self.on_route_locked:
                     h = self.relay_addr[0] if self.relay_addr else (self.relay_http_base_url or "relay")
-                    p = self.relay_addr[1] if self.relay_addr else 80
-                    self.on_route_locked(str(h), int(p), "Blind Relay HTTP")
+                    p = self.relay_addr[1] if self.relay_addr else 443
+                    mode_lbl = (
+                        "Blind Relay WSS"
+                        if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                        else "Blind Relay HTTP"
+                    )
+                    self.on_route_locked(str(h), int(p), mode_lbl)
 
         self._http_relay = HttpTunnelRelayClient(
             base_url=self.relay_http_base_url,
-            pin=self.clean_pin,
+            pin=self.routing_pin,
             role="R",
             on_packet_rx=_on_http_pkt,
             on_connected=_on_http_conn,
             relay_token=self.relay_token,
+            prefer_websocket=True,
+            proto_version="5.4.0",
+            canonical_host=self._relay_canonical_host,
         )
         self._http_relay.start()
 
@@ -359,7 +401,7 @@ class ReceiverWorker:
         elif self._use_relay and self.relay_addr:
             sendto_dualstack(
                 self.sock,
-                wrap_relay_packet(self.clean_pin, b"R", payload, relay_token=self.relay_token or None),
+                self._relay_framer.wrap(payload),
                 self.relay_addr[0],
                 self.relay_addr[1],
             )
@@ -372,7 +414,7 @@ class ReceiverWorker:
             sendto_dualstack(self.sock, syn, ip, port)
 
         if self.relay_addr and not self._punch_locked:
-            hello = wrap_relay_packet(self.clean_pin, b"R", syn, relay_token=self.relay_token or None)
+            hello = self._relay_framer.wrap(syn)
             sendto_dualstack(self.sock, hello, self.relay_addr[0], self.relay_addr[1])
 
         if self._use_http_relay and self._http_relay is not None:
@@ -386,7 +428,7 @@ class ReceiverWorker:
                 sendto_dualstack(self.sock, syn, ip, port)
 
     def request_pli(self, force: bool = False) -> None:
-        """Solicita keyframe IDR limpo via MAGIC_PLI legado + WsMsgType.PLI_REQ autenticado AEAD."""
+        """Solicita keyframe IDR limpo exclusivamente via AEAD (`DAV_PLI1` + `WsMsgType.PLI_REQ`)."""
         now = time.perf_counter()
         min_gap = 0.06 if force else 0.14
         if now - self._last_pli_time < min_gap:
@@ -394,9 +436,13 @@ class ReceiverWorker:
         self._last_pli_time = now
         if force:
             self._awaiting_clean_idr = True
-        pli_msg = f"{MAGIC_PLI.decode('ascii')}:{self.clean_pin}".encode("ascii")
-        self._send_to_sender(pli_msg)
         if self.dp.pake.confirmed:
+            try:
+                pli_aead = self.dp.build_pli_datagram()
+                if pli_aead is not None:
+                    self._send_to_sender(pli_aead)
+            except Exception:
+                pass
             try:
                 ws_pli = self.workspace_agent.channel.send_unreliable(WsMsgType.PLI_REQ, b"IDR")
                 self.send_workspace_raw(ws_pli)
@@ -421,6 +467,7 @@ class ReceiverWorker:
         last_relay_bind = 0.0
         last_ws_housekeeping = 0.0
         last_input_hb = 0.0
+        last_aead_hb = 0.0
 
         while self._running:
             mono_now = time.monotonic()
@@ -430,6 +477,12 @@ class ReceiverWorker:
                 dup_dgram = self.dp.build_input_datagram(raw_24b)
                 if dup_dgram:
                     self._send_to_sender(dup_dgram)
+
+            if self.dp.pake.confirmed and (mono_now - last_aead_hb >= 1.5):
+                last_aead_hb = mono_now
+                hb_pkt = self.dp.build_heartbeat_datagram()
+                if hb_pkt is not None:
+                    self._send_to_sender(hb_pkt)
 
             if self.dp.pake.confirmed and (mono_now - last_ws_housekeeping >= 0.025):
                 last_ws_housekeeping = mono_now
@@ -472,7 +525,7 @@ class ReceiverWorker:
             ):
                 sendto_dualstack(
                     self.sock,
-                    wrap_relay_packet(self.clean_pin, b"R", b"BIND", relay_token=self.relay_token or None),
+                    self._relay_framer.wrap(b"BIND"),
                     self.relay_addr[0],
                     self.relay_addr[1],
                 )
@@ -490,7 +543,7 @@ class ReceiverWorker:
             from_http_relay = False
             if self._http_rx_queue:
                 raw_pkt = self._http_rx_queue.popleft()
-                addr = self.relay_addr or ("http-relay", 80)
+                addr = self.relay_addr or ("http-relay", 443)
                 from_http_relay = True
             else:
                 try:
@@ -508,11 +561,11 @@ class ReceiverWorker:
             total_packets += 1
             interval_bytes += len(raw_pkt)
 
-            if raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
+            if raw_pkt.startswith(MAGIC_RLY3) or raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
                 unwrapped = unwrap_relay_packet(raw_pkt)
                 if unwrapped:
                     r_pin, _, payload = unwrapped
-                    if r_pin == self.clean_pin:
+                    if r_pin in (self.routing_pin, self.routing_pin[:8]):
                         if payload in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
                             if not self._punch_locked and self.relay_addr:
                                 self._use_relay = True
@@ -535,6 +588,29 @@ class ReceiverWorker:
             ev = self.dp.process_packet(raw_pkt)
             kind = ev["kind"]
 
+            if kind == "pake_cookie":
+                if ev["reply_pake"] is not None:
+                    if from_http_relay and self._http_relay is not None:
+                        self._http_relay.send_datagram(ev["reply_pake"])
+                    elif self._use_relay and self.relay_addr:
+                        sendto_dualstack(
+                            self.sock,
+                            self._relay_framer.wrap(ev["reply_pake"]),
+                            self.relay_addr[0],
+                            self.relay_addr[1],
+                        )
+                    else:
+                        sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
+                continue
+
+            if kind == "heartbeat":
+                continue
+
+            if kind == "rekey":
+                if ev["rekey_reply"] is not None:
+                    self._send_to_sender(ev["rekey_reply"])
+                continue
+
             if kind == "pake":
                 from_udp_relay = bool((not from_http_relay) and self.relay_addr and addr == self.relay_addr)
                 from_any_relay = from_http_relay or from_udp_relay
@@ -556,7 +632,11 @@ class ReceiverWorker:
                         self._stop_http_relay()
                     self._punch_locked = True
                     if self._use_http_relay:
-                        mode_tag = "Blind Relay HTTP"
+                        mode_tag = (
+                            "Blind Relay WSS"
+                            if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                            else "Blind Relay HTTP"
+                        )
                     elif self._use_relay:
                         mode_tag = "Blind Relay UDP"
                     elif is_lan_address(addr[0]):
@@ -574,7 +654,7 @@ class ReceiverWorker:
                     elif self._use_relay and self.relay_addr:
                         sendto_dualstack(
                             self.sock,
-                            wrap_relay_packet(self.clean_pin, b"R", ev["reply_pake"], relay_token=self.relay_token or None),
+                            self._relay_framer.wrap(ev["reply_pake"]),
                             self.relay_addr[0],
                             self.relay_addr[1],
                         )

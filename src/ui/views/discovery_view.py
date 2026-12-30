@@ -60,13 +60,13 @@ class DiscoveryView(QWidget):
             self.tbl_peers.setItem(row, 2, QTableWidgetItem(str(p.get("port", ""))))
             
             is_sharing = p.get("is_sharing", False)
-            status_text = "Compartilhando (Ao Vivo)" if is_sharing else "Disponível"
+            status_text = "Disponivel — requer chave" if is_sharing else "Detectado — requer chave"
             item_status = QTableWidgetItem(status_text)
             if is_sharing:
                 item_status.setForeground(QBrush(QColor("#86efac")))
             self.tbl_peers.setItem(row, 3, item_status)
 
-            btn_conn = QPushButton("Conectar")
+            btn_conn = QPushButton("Selecionar")
             btn_conn.setObjectName("secondaryBtn")
             peer_ip = p.get("ip", "")
             peer_port = p.get("port", 9000)
