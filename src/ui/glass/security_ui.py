@@ -57,9 +57,11 @@ class HostApprovalDialog(QDialog):
         parent=None,
         legacy_peer: bool = False,
         peer_version: str = "",
+        default_grant_control: bool = True,
     ):
         super().__init__(parent)
         self.decision = self.DECISION_REJECT
+        self._legacy_peer = bool(legacy_peer)
         self._remaining = max(5, int(timeout_sec))
         self.setWindowTitle("Solicitacao de Conexao — DA-V")
         self.setModal(True)
@@ -145,9 +147,15 @@ class HostApprovalDialog(QDialog):
                 "border-radius: 6px; padding: 6px 8px;"
             )
             c_lay.addWidget(lbl_legacy)
+        init_grant = bool(default_grant_control) and not self._legacy_peer
+        self.chk_grant_control = QCheckBox("Conceder controle de Teclado e Mouse a este convidado")
+        self.chk_grant_control.setChecked(init_grant)
+        self.chk_grant_control.setStyleSheet("font-size: 12px; font-weight: 600; color: #f8fafc; padding-top: 6px;")
+        c_lay.addWidget(self.chk_grant_control)
+
         lbl_hint = QLabel(
-            "A sessao inicia sempre em modo Somente Visualizacao. Controle remoto, "
-            "arquivos e privilégio Admin permanecem bloqueados ate liberacao manual."
+            "Arquivos, area de transferencia (clipboard), gamepads, terminal remoto e privilegio Admin "
+            "permanecem bloqueados ate liberacao manual."
         )
         lbl_hint.setWordWrap(True)
         lbl_hint.setStyleSheet("font-size: 11px; color: #94a3b8; padding-top: 4px;")
@@ -172,11 +180,19 @@ class HostApprovalDialog(QDialog):
         self.btn_reject.clicked.connect(self._on_reject)
         btn_row.addWidget(self.btn_reject)
 
-        self.btn_accept = QPushButton("Aceitar (Somente Video)")
+        self.btn_accept = QPushButton(
+            "Aceitar (Teclado + Mouse)" if init_grant else "Aceitar (Somente Video)"
+        )
         self.btn_accept.setObjectName("acceptBtn")
         self.btn_accept.clicked.connect(self._on_accept)
         btn_row.addWidget(self.btn_accept, stretch=1)
         lay.addLayout(btn_row)
+
+        self.chk_grant_control.toggled.connect(
+            lambda checked: self.btn_accept.setText(
+                "Aceitar (Teclado + Mouse)" if checked else "Aceitar (Somente Video)"
+            )
+        )
 
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -203,6 +219,10 @@ class HostApprovalDialog(QDialog):
         self._timer.stop()
         self.decision = self.DECISION_REJECT
         self.reject()
+
+    @property
+    def grant_control(self) -> bool:
+        return bool(self.chk_grant_control.isChecked())
 
     def _on_block(self) -> None:
         self._timer.stop()
@@ -300,8 +320,14 @@ class HostSessionBanner(QWidget):
         tags: List[str] = ["TELA"]
         if audio_enabled:
             tags.append("AUDIO")
-        if p.get("allow_input"):
-            tags.append("CONTROLE")
+        allow_kb = bool(p.get("allow_keyboard", p.get("allow_input", False)))
+        allow_ms = bool(p.get("allow_mouse", p.get("allow_input", False)))
+        if allow_kb and allow_ms:
+            tags.append("CONTROLE (TECLADO + MOUSE)")
+        elif allow_kb:
+            tags.append("CONTROLE (TECLADO)")
+        elif allow_ms:
+            tags.append("CONTROLE (MOUSE)")
         if p.get("allow_gamepad"):
             tags.append("GAMEPAD")
         if p.get("allow_clipboard"):
@@ -311,10 +337,14 @@ class HostSessionBanner(QWidget):
         if p.get("admin_elevated"):
             tags.append("ADMIN")
 
-        who = peer_label if peer_label else (f"{peer_count} cliente(s)" if peer_count > 0 else "Standby")
+        if peer_count >= 2:
+            who = f"{peer_count} USUARIOS ATIVOS"
+        else:
+            who = peer_label if peer_label else (f"{peer_count} cliente(s)" if peer_count > 0 else "Standby")
         self.lbl_summary.setText(f"DA-V [{who}]  |  {' + '.join(tags)}")
         any_interactive = bool(
-            p.get("allow_input")
+            allow_kb
+            or allow_ms
             or p.get("allow_gamepad")
             or p.get("allow_clipboard")
             or p.get("allow_files")
@@ -524,22 +554,32 @@ class UnattendedConfigDialog(QDialog):
         perms_lay.setContentsMargins(12, 10, 12, 10)
         perms_lay.setSpacing(6)
 
-        lbl_perms = QLabel("Permissoes padrao para clientes autenticados por senha (ate 4 usuarios simultaneos):")
+        lbl_perms = QLabel("Permissoes padrao para clientes autenticados por senha (ate 8 P2P / 4 Relay):")
         lbl_perms.setWordWrap(True)
         lbl_perms.setStyleSheet("font-size: 12px; font-weight: 600; color: #e2e8f0;")
         perms_lay.addWidget(lbl_perms)
 
         perms = dict(status.get("permissions") or {})
-        self.chk_input = QCheckBox("Permitir mouse e teclado")
-        self.chk_input.setChecked(True if not self._has_password else bool(perms.get("allow_input", False)))
-        perms_lay.addWidget(self.chk_input)
+        init_kb = True if not self._has_password else bool(perms.get("allow_keyboard", perms.get("allow_input", False)))
+        init_ms = True if not self._has_password else bool(perms.get("allow_mouse", perms.get("allow_input", False)))
+
+        self.chk_keyboard = QCheckBox("Permitir teclado remoto")
+        self.chk_keyboard.setChecked(init_kb)
+        perms_lay.addWidget(self.chk_keyboard)
+
+        self.chk_mouse = QCheckBox("Permitir mouse remoto")
+        self.chk_mouse.setChecked(init_ms)
+        perms_lay.addWidget(self.chk_mouse)
+
+        # Alias de retrocompatibilidade para testes antigos
+        self.chk_input = self.chk_keyboard
 
         self.chk_gamepad = QCheckBox("Permitir controles / gamepads virtuais")
-        self.chk_gamepad.setChecked(True if not self._has_password else bool(perms.get("allow_gamepad", False)))
+        self.chk_gamepad.setChecked(False if not self._has_password else bool(perms.get("allow_gamepad", False)))
         perms_lay.addWidget(self.chk_gamepad)
 
         self.chk_clipboard = QCheckBox("Permitir area de transferencia")
-        self.chk_clipboard.setChecked(True if not self._has_password else bool(perms.get("allow_clipboard", False)))
+        self.chk_clipboard.setChecked(False if not self._has_password else bool(perms.get("allow_clipboard", False)))
         perms_lay.addWidget(self.chk_clipboard)
 
         self.chk_files = QCheckBox("Permitir transferencia de arquivos")
@@ -659,11 +699,15 @@ class UnattendedConfigDialog(QDialog):
         super().accept()
 
     def get_values(self) -> Dict[str, object]:
+        kb = self.chk_keyboard.isChecked()
+        ms = self.chk_mouse.isChecked()
         return {
             "enabled": self.chk_enabled.isChecked(),
             "password": self.txt_password.text(),
             "permissions": {
-                "allow_input": self.chk_input.isChecked(),
+                "allow_input": bool(kb or ms),
+                "allow_keyboard": kb,
+                "allow_mouse": ms,
                 "allow_gamepad": self.chk_gamepad.isChecked(),
                 "allow_clipboard": self.chk_clipboard.isChecked(),
                 "allow_files": self.chk_files.isChecked(),

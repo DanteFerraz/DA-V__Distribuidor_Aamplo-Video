@@ -35,6 +35,7 @@ EVENT_PEER_APPROVAL_REQUEST = "security.peer_approval_request"
 EVENT_SECURITY_LOCKOUT = "security.pake_lockout"
 EVENT_UNATTENDED_PEER_CONNECTED = "remote.unattended_peer_connected"
 EVENT_PEER_DISCONNECTED = "remote.peer_disconnected"
+EVENT_PEER_ROSTER_CHANGED = "remote.peer_roster_changed"
 
 
 @runtime_checkable

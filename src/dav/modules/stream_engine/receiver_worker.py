@@ -27,7 +27,12 @@ from src.dav.modules.remote_desktop.protocol import (
     WsMsgType,
     unpack_input_echo,
 )
-from src.dav.modules.remote_desktop.security_gate import SecurityGate, WorkspacePermissions
+from src.dav.modules.remote_desktop.security_gate import (
+    KEYBOARD_EV_TYPES,
+    MOUSE_EV_TYPES,
+    SecurityGate,
+    WorkspacePermissions,
+)
 from src.dav.modules.remote_desktop.workspace_agent import WorkspaceAgent
 from src.dav.modules.telemetry.stage_probe import probe_send
 from src.dav.modules.transport_p2p.blind_relay import (
@@ -88,6 +93,7 @@ class ReceiverWorker:
         routing_pin: str = "",
         relay_proto: int = 3,
         relay_canonical_host: str = "",
+        relay_slot_id: int = 0,
         on_peer_bye_http: Optional[Callable[[], None]] = None,
     ):
         self.sock = sock
@@ -100,12 +106,14 @@ class ReceiverWorker:
         self.relay_addr = (canonicalize_ip(relay_addr[0]), int(relay_addr[1])) if relay_addr else None
         self.relay_token: str = str(relay_token or "").strip()
         self.relay_proto: int = 3 if int(relay_proto or 3) >= 3 else 2
+        self.relay_slot_id: int = max(0, int(relay_slot_id or 0))
         self._relay_canonical_host: str = str(relay_canonical_host or "").strip()
         self._relay_framer = RelayPacketFramer(
             self.routing_pin,
             b"R",
             relay_token=self.relay_token,
             proto_level=self.relay_proto,
+            slot_id=self.relay_slot_id,
         )
         self._on_peer_bye_http = on_peer_bye_http
         self.relay_http_base_url: Optional[str] = relay_http_base_url or (
@@ -282,13 +290,25 @@ class ReceiverWorker:
             pass
 
     def send_remote_input(self, pkt: InputEventPacket) -> bool:
-        """Empacota e envia evento PT_INPUT em < 0.1 ms no mesmo socket UDP."""
+        """Empacota e envia evento PT_INPUT em < 0.1 ms no mesmo socket UDP (validacao singular KBM)."""
         if not self._running or not self.dp.pake.confirmed:
             return False
-        if pkt.ev_type == EvType.GAMEPAD_STATE:
+        ev = pkt.ev_type
+        if ev == EvType.GAMEPAD_STATE:
             if not self.peer_permissions.allow_gamepad:
                 return False
-        elif not self.peer_permissions.allow_input and pkt.ev_type != EvType.RELEASE_ALL:
+        elif ev in (EvType.RELEASE_ALL, EvType.RELEASE_KEYBOARD, EvType.RELEASE_MOUSE):
+            pass
+        elif ev in KEYBOARD_EV_TYPES:
+            if not self.peer_permissions.allow_keyboard:
+                return False
+        elif ev in MOUSE_EV_TYPES:
+            if not self.peer_permissions.allow_mouse:
+                return False
+        elif ev == EvType.HEARTBEAT:
+            if not (self.peer_permissions.allow_keyboard or self.peer_permissions.allow_mouse):
+                return False
+        elif not self.peer_permissions.allow_input:
             return False
         if pkt.client_ts_us <= 0:
             pkt.client_ts_us = int(time.perf_counter_ns() // 1000)
@@ -338,12 +358,15 @@ class ReceiverWorker:
                 self.relay_token = str(relay_info["token"]).strip()
             if relay_info.get("proto"):
                 self.relay_proto = 3 if int(relay_info["proto"]) >= 3 else 2
+            if relay_info.get("slot_id"):
+                self.relay_slot_id = max(0, int(relay_info["slot_id"]))
             if relay_info.get("canonical_host"):
                 self._relay_canonical_host = str(relay_info["canonical_host"]).strip()
             self._relay_framer.update(
                 routing_pin=self.routing_pin,
                 relay_token=self.relay_token,
                 proto_level=self.relay_proto,
+                slot_id=self.relay_slot_id,
             )
             if relay_info.get("http_base_url"):
                 self.relay_http_base_url = str(relay_info["http_base_url"])
@@ -383,6 +406,7 @@ class ReceiverWorker:
             prefer_websocket=True,
             proto_version="5.4.0",
             canonical_host=self._relay_canonical_host,
+            slot_id=self.relay_slot_id,
         )
         self._http_relay.start()
 

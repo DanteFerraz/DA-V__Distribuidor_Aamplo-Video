@@ -1,4 +1,4 @@
-﻿# scripts/build_windows.ps1
+# scripts/build_windows.ps1
 # Script de Compilação Local de Build e Instalador — DA-V v5.0.0
 # Autor: Dante Ferraz (MonoTech)
 
@@ -47,9 +47,13 @@ py -3.13 -m PyInstaller --noconfirm --clean --onedir --windowed `
   --hidden-import src.dav.modules.remote_desktop.unattended_store `
   --hidden-import src.dav.modules.remote_desktop.autostart `
   --hidden-import src.dav.modules.remote_desktop.function_registry `
+  --hidden-import src.dav.modules.remote_desktop.hotkey_config `
+  --hidden-import src.dav.modules.stream_engine.multipeer_state `
   --hidden-import src.ui.glass.security_ui `
+  --hidden-import src.ui.hotkey_manager `
   --hidden-import src.dav.modules.universal_input.manifest `
   --hidden-import PySide6.QtMultimedia `
+  --hidden-import PySide6.QtNetwork `
   --collect-all sdl2dll `
   --add-binary "$Root\third_party\vigem\x64\ViGEmClient.dll;third_party/vigem/x64" `
   --add-data "$Root\third_party\vigem\install\x64\ViGEmBusSetup_x64.msi;third_party/vigem/install/x64" `

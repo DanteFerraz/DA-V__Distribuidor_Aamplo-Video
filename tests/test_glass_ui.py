@@ -355,11 +355,17 @@ def test_interactive_switch_and_glass_installers(monkeypatch):
     try:
         toggled_vals = []
         sender.interactive_toggled.connect(toggled_vals.append)
-        assert not sender.switch_interactive.isChecked()
+        # v5.4+: Controle remoto (teclado + mouse) inicia ativo por padrao
+        assert sender.switch_interactive.isChecked()
         assert not sender.btn_admin_privilege.isVisible()
 
         sender.switch_interactive.toggle()
-        assert toggled_vals == [True]
+        assert toggled_vals == [False]
+        assert not sender.switch_interactive.isChecked()
+        assert sender.btn_admin_privilege.isHidden()
+
+        sender.switch_interactive.toggle()
+        assert toggled_vals == [False, True]
         assert sender.switch_interactive.isChecked()
         assert not sender.btn_admin_privilege.isHidden()
 

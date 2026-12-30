@@ -45,6 +45,7 @@ from src.dav.kernel.contracts import (
     EVENT_GAMEPAD_RUMBLE_ACK,
     EVENT_PEER_APPROVAL_REQUEST,
     EVENT_PEER_DISCONNECTED,
+    EVENT_PEER_ROSTER_CHANGED,
     EVENT_REMOTE_CLIPBOARD,
     EVENT_REMOTE_FILE_STATUS,
     EVENT_REMOTE_INPUT_METRICS,
@@ -63,7 +64,10 @@ from src.dav.modules.audio.service import AudioService
 from src.dav.modules.capture.service import CaptureService
 from src.dav.modules.codec.service import CodecService
 from src.dav.modules.remote_desktop.elevation import is_process_elevated
-from src.dav.modules.remote_desktop.security_gate import WorkspacePermissions
+from src.dav.modules.remote_desktop.security_gate import (
+    WorkspacePermissions,
+    default_session_permissions,
+)
 from src.dav.modules.remote_desktop.service import RemoteDesktopService
 from src.dav.modules.stream_engine.receiver_worker import ReceiverWorker
 from src.dav.modules.stream_engine.sender_worker import SenderWorker
@@ -142,10 +146,14 @@ class StreamEngineService:
         self._current_role: Optional[str] = None
         self._active_route: Optional[Dict[str, Any]] = None
         self._latest_stats: Dict[str, Any] = {}
-        self._remote_perms = WorkspacePermissions(admin_elevated=is_process_elevated())
+        init_session_perms = default_session_permissions()
+        init_session_perms.admin_elevated = is_process_elevated()
+        self._remote_perms = init_session_perms
         self._peer_remote_perms = WorkspacePermissions()
         self._client_gamepad_enabled: bool = False
         self._host_gamepad_roster: List[Dict[str, Any]] = []
+        self._host_peer_roster: List[Dict[str, Any]] = []
+        self._protected_host_combos: List[Tuple[int, int]] = []
 
         # Estado de subprocesso TX e socket preparado RX (fluxo desktop GIL-free)
         self._dll = None
@@ -321,6 +329,9 @@ class StreamEngineService:
                 self.bus.publish(EVENT_UNATTENDED_PEER_CONNECTED, payload)
             elif kind == "peer_disconnected":
                 self.bus.publish(EVENT_PEER_DISCONNECTED, payload)
+            elif kind == "peer_roster":
+                self._host_peer_roster = list(payload or [])
+                self.bus.publish(EVENT_PEER_ROSTER_CHANGED, self._host_peer_roster)
 
         eff_perms = (
             unattended_perms
@@ -352,6 +363,8 @@ class StreamEngineService:
             routing_pin=routing_pin or host_id or pin,
         )
         sender.start()
+        if self._protected_host_combos:
+            sender.set_protected_host_combos(self._protected_host_combos)
         self._sender = sender
         self._current_role = "sender"
 
@@ -586,6 +599,11 @@ class StreamEngineService:
             ),
         )
         self._sender_process.start()
+        if self._protected_host_combos and self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("SET_PROTECTED_HOST_COMBOS", list(self._protected_host_combos)))
+            except Exception:
+                pass
         self._fallback_running = True
         self._current_role = "sender"
 
@@ -647,6 +665,9 @@ class StreamEngineService:
                         self.bus.publish(EVENT_UNATTENDED_PEER_CONNECTED, evt[1])
                     elif evt[0] == "PEER_DISCONNECTED":
                         self.bus.publish(EVENT_PEER_DISCONNECTED, evt[1])
+                    elif evt[0] == "PEER_ROSTER":
+                        self._host_peer_roster = list(evt[1] or [])
+                        self.bus.publish(EVENT_PEER_ROSTER_CHANGED, self._host_peer_roster)
                     elif evt[0] == "log":
                         if self._user_log_callback:
                             try:
@@ -726,11 +747,13 @@ class StreamEngineService:
             inherited_endpoint_info=inherited_endpoint_info,
         )
 
-    def notify_peer_bye_by_ip(self, peer_ip: str) -> None:
-        """Propaga evento `peer_bye` do Rendezvous para desconexao imediata do peer."""
+    def notify_peer_bye_by_ip(self, peer_ip: str, relay_slot_id: int = 0) -> None:
+        """Propaga evento `peer_bye` do Rendezvous (por slot_id ou IP) para desconexao imediata do peer."""
+        if self._sender is not None:
+            self._sender.disconnect_peer_by_bye(bye_ip=str(peer_ip or ""), relay_slot_id=int(relay_slot_id or 0))
         if self._sender_cmd_queue is not None:
             try:
-                self._sender_cmd_queue.put_nowait(("PEER_BYE_BY_IP", str(peer_ip or "")))
+                self._sender_cmd_queue.put_nowait(("PEER_BYE_BY_IP", str(peer_ip or ""), int(relay_slot_id or 0)))
             except Exception:
                 pass
 
@@ -742,7 +765,7 @@ class StreamEngineService:
     ) -> None:
         if self._sender is not None:
             cands = build_peer_candidates(peer_info, my_public_ip=my_public_ip)
-            self._sender.pair_peer(cands, relay_info=relay_info or peer_info.get("_relay"))
+            self._sender.pair_peer(cands, relay_info=relay_info or peer_info.get("_relay"), peer_meta=peer_info)
         if self._sender_cmd_queue is not None:
             try:
                 self._sender_cmd_queue.put(("PAIR_PEER", peer_info, my_public_ip, relay_info))
@@ -874,6 +897,7 @@ class StreamEngineService:
         relay_http_url: Optional[str] = None
         relay_token: str = ""
         relay_proto: int = 3
+        relay_slot_id: int = 0
         relay_canonical_host: str = ""
         if relay_info and relay_info.get("host") and relay_info.get("port"):
             relay_addr = (str(relay_info["host"]), int(relay_info["port"]))
@@ -883,6 +907,8 @@ class StreamEngineService:
                 relay_token = str(relay_info["token"]).strip()
             if relay_info.get("proto"):
                 relay_proto = 3 if int(relay_info["proto"]) >= 3 else 2
+            if relay_info.get("slot_id"):
+                relay_slot_id = max(0, int(relay_info["slot_id"]))
             if relay_info.get("canonical_host"):
                 relay_canonical_host = str(relay_info["canonical_host"]).strip()
 
@@ -953,6 +979,7 @@ class StreamEngineService:
             routing_pin=routing_pin or pin,
             relay_proto=relay_proto,
             relay_canonical_host=relay_canonical_host,
+            relay_slot_id=relay_slot_id,
             on_peer_bye_http=on_peer_bye_http,
         )
         receiver.set_gamepad_enabled(self._client_gamepad_enabled)
@@ -963,8 +990,19 @@ class StreamEngineService:
         return True
 
     def set_remote_permissions(self, **perms: bool) -> Dict[str, bool]:
+        has_k = "allow_keyboard" in perms and perms["allow_keyboard"] is not None
+        has_m = "allow_mouse" in perms and perms["allow_mouse"] is not None
+        has_in = "allow_input" in perms and perms["allow_input"] is not None
+        if has_k:
+            self._remote_perms.allow_keyboard = bool(perms["allow_keyboard"])
+        if has_m:
+            self._remote_perms.allow_mouse = bool(perms["allow_mouse"])
+        if has_in and not (has_k or has_m):
+            v = bool(perms["allow_input"])
+            self._remote_perms.allow_keyboard = v
+            self._remote_perms.allow_mouse = v
+        self._remote_perms.allow_input = bool(self._remote_perms.allow_keyboard or self._remote_perms.allow_mouse)
         for k in (
-            "allow_input",
             "allow_gamepad",
             "allow_clipboard",
             "allow_files",
@@ -984,18 +1022,55 @@ class StreamEngineService:
         self.bus.publish(EVENT_REMOTE_PERM_CHANGED, snap)
         return snap
 
+    def set_peer_permissions(self, peer_id: str, **perms: bool) -> Optional[Dict[str, bool]]:
+        if self._sender is not None:
+            return self._sender.set_peer_permissions(peer_id, **perms)
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("SET_PEER_PERMS", str(peer_id), dict(perms)))
+                return dict(perms)
+            except Exception:
+                return None
+        return None
+
+    def disconnect_peer(self, peer_id: str, reason: str = "host_kick") -> bool:
+        if self._sender is not None:
+            return self._sender.disconnect_peer(peer_id, reason=reason)
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("DISCONNECT_PEER", str(peer_id), str(reason)))
+                return True
+            except Exception:
+                return False
+        return False
+
+    def set_protected_host_combos(self, combos: List[Tuple[int, int]]) -> None:
+        self._protected_host_combos = [(int(m) & 0x0F, int(h)) for m, h in combos if int(h) > 0]
+        if self._sender is not None:
+            self._sender.set_protected_host_combos(self._protected_host_combos)
+        if self._sender_cmd_queue is not None:
+            try:
+                self._sender_cmd_queue.put_nowait(("SET_PROTECTED_HOST_COMBOS", list(self._protected_host_combos)))
+            except Exception:
+                pass
+
+    def get_peer_roster(self) -> List[Dict[str, Any]]:
+        if self._sender is not None:
+            return self._sender.get_peer_roster()
+        return list(self._host_peer_roster)
+
     def get_remote_permissions(self) -> Dict[str, bool]:
         return self._remote_perms.to_dict()
 
     def get_peer_remote_permissions(self) -> Dict[str, bool]:
         return self._peer_remote_perms.to_dict()
 
-    def approve_peer(self, peer_id: str) -> bool:
+    def approve_peer(self, peer_id: str, grant_control: Optional[bool] = None) -> bool:
         if self._sender is not None:
-            return self._sender.approve_peer(peer_id)
+            return self._sender.approve_peer(peer_id, grant_control=grant_control)
         if self._sender_cmd_queue is not None:
             try:
-                self._sender_cmd_queue.put_nowait(("APPROVE_PEER", str(peer_id)))
+                self._sender_cmd_queue.put_nowait(("APPROVE_PEER", str(peer_id), grant_control))
                 return True
             except Exception:
                 return False
@@ -1023,6 +1098,8 @@ class StreamEngineService:
 
     def panic_revoke_remote(self) -> Dict[str, bool]:
         self._remote_perms.allow_input = False
+        self._remote_perms.allow_keyboard = False
+        self._remote_perms.allow_mouse = False
         self._remote_perms.allow_gamepad = False
         self._remote_perms.allow_clipboard = False
         self._remote_perms.allow_files = False

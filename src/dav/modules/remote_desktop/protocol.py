@@ -50,6 +50,8 @@ class EvType(IntEnum):
     RELEASE_ALL = 9
     KEY_UNICODE = 10
     GAMEPAD_STATE = 11
+    RELEASE_KEYBOARD = 12
+    RELEASE_MOUSE = 13
 
 
 class MouseBtn(IntEnum):

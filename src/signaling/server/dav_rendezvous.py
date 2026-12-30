@@ -69,6 +69,13 @@ MAX_RESOLVE_FAILS_PER_MIN = 5
 MAX_RESOLVE_FAILS_LOCKOUT = 15
 RESOLVE_LOCKOUT_SEC = 900.0
 MAX_RELAY_PPS_PER_SESSION = 3000
+MAX_RECEIVER_SLOTS = 16
+MAX_RELAY_RECEIVERS_PER_SESSION = 4  # Limite defensivo para VPS 1 GB RAM (8 peers em P2P direto)
+
+# Codificacao zero-overhead de slot_id (1..16) no byte `role` do DAV_RLY3 (29 B inalterados)
+ROLE_SENDER_SLOT_BASE = 0x40    # 0x41..0x50 = Sender -> Receiver slot 1..16 (b'S'=0x53)
+ROLE_RECEIVER_SLOT_BASE = 0x80  # 0x81..0x90 = Receiver slot 1..16 -> Sender (b'R'=0x52)
+WS_SLOT_PREFIX_MAGIC = b"\xFE\xDA"
 
 # Hardening HTTP e memoria (VM Oracle 1 GB RAM)
 MAX_HTTP_BODY_BYTES = 131072         # 128 KiB (rejeita >128 KiB com 413 + Connection: close)
@@ -112,6 +119,36 @@ def _compute_relay_v3_mac(relay_token: str, header_pin_role_seq: bytes) -> bytes
     """Calcula HMAC-SHA256[:8] sobre `b"DAV-RLY3|" + data[8:21]` (identico a blind_relay.py)."""
     key = str(relay_token).encode("ascii", errors="ignore")
     return hmac.new(key, b"DAV-RLY3|" + header_pin_role_seq, hashlib.sha256).digest()[:8]
+
+
+def _decode_role_and_slot(role_b: bytes) -> Optional[Tuple[str, int]]:
+    if not role_b:
+        return None
+    b = role_b[0]
+    if b == ord("S"):
+        return ("S", 0)
+    if b == ord("R"):
+        return ("R", 0)
+    if (ROLE_SENDER_SLOT_BASE + 1) <= b <= (ROLE_SENDER_SLOT_BASE + MAX_RECEIVER_SLOTS):
+        return ("S", b - ROLE_SENDER_SLOT_BASE)
+    if (ROLE_RECEIVER_SLOT_BASE + 1) <= b <= (ROLE_RECEIVER_SLOT_BASE + MAX_RECEIVER_SLOTS):
+        return ("R", b - ROLE_RECEIVER_SLOT_BASE)
+    return None
+
+
+def _pack_ws_slot_frame(slot_id: int, payload: bytes) -> bytes:
+    sid = int(slot_id or 0)
+    if 1 <= sid <= MAX_RECEIVER_SLOTS:
+        return WS_SLOT_PREFIX_MAGIC + bytes([sid]) + payload
+    return payload
+
+
+def _unpack_ws_slot_frame(raw: bytes) -> Tuple[int, bytes]:
+    if len(raw) >= 3 and raw[:2] == WS_SLOT_PREFIX_MAGIC:
+        sid = raw[2]
+        if 1 <= sid <= MAX_RECEIVER_SLOTS:
+            return sid, raw[3:]
+    return 0, raw
 
 
 def _verify_ed25519_register_sig(
@@ -200,6 +237,42 @@ class _RelayReplayWindow:
         return True
 
 
+class RelayReceiverSlot:
+    """Estado isolado de Blind Relay (token, ReplayWindow(256) e rotas) por receptor individual."""
+
+    __slots__ = (
+        "slot_id",
+        "token",
+        "tag",
+        "replay_win",
+        "peer_ip",
+        "peer_port",
+        "udp_addr",
+        "http_queues",
+        "created_at",
+        "last_active",
+        "is_legacy",
+    )
+
+    def __init__(self, slot_id: int, peer_ip: str, peer_port: int, is_legacy: bool = False):
+        self.slot_id = int(slot_id)
+        self.token = secrets.token_hex(16)
+        self.tag = _relay_token_tag(self.token)
+        self.replay_win = _RelayReplayWindow(size=256)
+        self.peer_ip = str(peer_ip or "")
+        self.peer_port = int(peer_port or 0)
+        self.udp_addr: Optional[tuple] = None
+        self.http_queues: List[asyncio.Queue] = []
+        now = time.time()
+        self.created_at = now
+        self.last_active = now
+        self.is_legacy = bool(is_legacy)
+
+    @property
+    def has_active_relay(self) -> bool:
+        return bool(self.udp_addr is not None or self.http_queues)
+
+
 class SessionRecord:
     """Estado em memoria de uma sessao de pareamento ativa identificada por PIN / Host ID."""
 
@@ -282,6 +355,50 @@ class SessionRecord:
         # Filas do Blind Encrypted WebSocket / HTTP-Stream Relay (drop-oldest, max 96)
         self.http_sender_queues: List[asyncio.Queue] = []
         self.http_receiver_queues: List[asyncio.Queue] = []
+        self.sender_relay_multiplex: bool = False
+        self.receiver_slots: Dict[int, RelayReceiverSlot] = {}
+        self._next_slot_id: int = 1
+
+    def allocate_receiver_slot(self, peer_ip: str, peer_port: int, is_legacy: bool = False) -> RelayReceiverSlot:
+        """Aloca slot_id (1..16) e credenciais/ReplayWindow exclusivas por receptor."""
+        now = time.time()
+        stale_ids = [
+            sid
+            for sid, sl in self.receiver_slots.items()
+            if (not sl.has_active_relay) and (now - sl.last_active) > 120.0
+        ]
+        for sid in stale_ids:
+            self.receiver_slots.pop(sid, None)
+
+        chosen_id: Optional[int] = None
+        for offset in range(MAX_RECEIVER_SLOTS):
+            cand = ((self._next_slot_id - 1 + offset) % MAX_RECEIVER_SLOTS) + 1
+            if cand not in self.receiver_slots:
+                chosen_id = cand
+                break
+
+        if chosen_id is None:
+            # Recicla o slot mais antigo inativo (ou mais antigo global se todos ocupados)
+            inactive = [sl for sl in self.receiver_slots.values() if not sl.has_active_relay]
+            victim = min(inactive or list(self.receiver_slots.values()), key=lambda s: s.last_active)
+            chosen_id = victim.slot_id
+            self.receiver_slots.pop(chosen_id, None)
+
+        self._next_slot_id = (chosen_id % MAX_RECEIVER_SLOTS) + 1
+        slot = RelayReceiverSlot(chosen_id, peer_ip=peer_ip, peer_port=peer_port, is_legacy=is_legacy)
+        self.receiver_slots[chosen_id] = slot
+        return slot
+
+    def find_receiver_slot_by_token(self, provided_token: str) -> Optional[RelayReceiverSlot]:
+        if not provided_token:
+            return None
+        for slot in list(self.receiver_slots.values()):
+            if hmac.compare_digest(provided_token, slot.token):
+                return slot
+        return None
+
+    def active_relay_receiver_count(self) -> int:
+        return sum(1 for sl in self.receiver_slots.values() if sl.has_active_relay)
 
     def rotate_relay_credentials(self) -> None:
         self.sender_relay_token = secrets.token_hex(16)
@@ -290,6 +407,9 @@ class SessionRecord:
         self.receiver_relay_tag = _relay_token_tag(self.receiver_relay_token)
         self.sender_relay_replay = _RelayReplayWindow(size=256)
         self.receiver_relay_replay = _RelayReplayWindow(size=256)
+        self.receiver_slots.clear()
+        self.relay_receiver_addrs.clear()
+        self.relay_receiver_addr = None
 
     def allow_relay_packet(self) -> bool:
         now_s = int(time.monotonic())
@@ -304,12 +424,14 @@ class SessionRecord:
     def verify_relay_token(self, role: str, provided_token: str) -> bool:
         if not provided_token:
             return False
-        expected = self.sender_relay_token if role == "S" else self.receiver_relay_token
-        return hmac.compare_digest(provided_token, expected)
+        if role == "S":
+            return hmac.compare_digest(provided_token, self.sender_relay_token)
+        if hmac.compare_digest(provided_token, self.receiver_relay_token):
+            return True
+        return self.find_receiver_slot_by_token(provided_token) is not None
 
-    def push_to_http_role(self, target_role: str, raw_pkt: bytes) -> int:
-        """Empilha datagrama cifrado na fila da ponta oposta com politica drop-oldest anti-bufferbloat."""
-        queues = self.http_sender_queues if target_role == "S" else self.http_receiver_queues
+    @staticmethod
+    def _push_to_queues(queues: List[asyncio.Queue], raw_pkt: bytes) -> int:
         drops = 0
         for q in list(queues):
             if q.full():
@@ -322,6 +444,21 @@ class SessionRecord:
                 q.put_nowait(raw_pkt)
             except asyncio.QueueFull:
                 drops += 1
+        return drops
+
+    def push_to_http_role(self, target_role: str, raw_pkt: bytes, target_slot_id: int = 0) -> int:
+        """Empilha datagrama cifrado na fila da ponta oposta com politica drop-oldest e unicast por slot."""
+        if target_role == "S":
+            return self._push_to_queues(self.http_sender_queues, raw_pkt)
+        if target_slot_id > 0:
+            slot = self.receiver_slots.get(int(target_slot_id))
+            if slot is None:
+                return 0
+            return self._push_to_queues(slot.http_queues, raw_pkt)
+        drops = self._push_to_queues(self.http_receiver_queues, raw_pkt)
+        for sl in list(self.receiver_slots.values()):
+            if sl.http_queues:
+                drops += self._push_to_queues(sl.http_queues, raw_pkt)
         return drops
 
 
@@ -357,14 +494,17 @@ class RendezvousUdpGateway(asyncio.DatagramProtocol):
 
         if is_v3 or is_v2 or is_v1:
             pin_slot = data[8:16].rstrip(b"\x00").decode("ascii", errors="ignore")
-            role = data[16:17]
-            if role not in (b"S", b"R"):
+            decoded_rs = _decode_role_and_slot(data[16:17])
+            if decoded_rs is None:
                 return
+            role_str, slot_id = decoded_rs
+            role = b"S" if role_str == "S" else b"R"
             candidates = self._find_candidate_records(pin_slot)
             if not candidates:
                 return
 
             record: Optional[SessionRecord] = None
+            matched_slot: Optional[RelayReceiverSlot] = None
             inner = b""
 
             if is_v3:
@@ -373,15 +513,44 @@ class RendezvousUdpGateway(asyncio.DatagramProtocol):
                 mac8 = data[21:29]
                 inner = data[29:]
                 for cand in candidates:
-                    tok = cand.sender_relay_token if role == b"S" else cand.receiver_relay_token
-                    exp_mac = _compute_relay_v3_mac(tok, hdr_pin_role_seq)
-                    if hmac.compare_digest(mac8, exp_mac):
-                        record = cand
-                        break
+                    if role == b"S":
+                        exp_mac = _compute_relay_v3_mac(cand.sender_relay_token, hdr_pin_role_seq)
+                        if hmac.compare_digest(mac8, exp_mac):
+                            record = cand
+                            break
+                    else:
+                        if slot_id > 0:
+                            sl = cand.receiver_slots.get(slot_id)
+                            if sl is not None:
+                                exp_mac = _compute_relay_v3_mac(sl.token, hdr_pin_role_seq)
+                                if hmac.compare_digest(mac8, exp_mac):
+                                    record = cand
+                                    matched_slot = sl
+                                    break
+                        else:
+                            # Compatibilidade: receptor 0936fbe enviando role=b'R' com token de slot
+                            for sl in list(cand.receiver_slots.values()):
+                                exp_mac = _compute_relay_v3_mac(sl.token, hdr_pin_role_seq)
+                                if hmac.compare_digest(mac8, exp_mac):
+                                    record = cand
+                                    matched_slot = sl
+                                    slot_id = sl.slot_id
+                                    break
+                            if record is not None:
+                                break
+                            exp_mac = _compute_relay_v3_mac(cand.receiver_relay_token, hdr_pin_role_seq)
+                            if hmac.compare_digest(mac8, exp_mac):
+                                record = cand
+                                break
                 if record is None:
                     self.server.total_relay_auth_failures += 1
                     return
-                rwin = record.sender_relay_replay if role == b"S" else record.receiver_relay_replay
+                if role == b"S":
+                    rwin = record.sender_relay_replay
+                elif matched_slot is not None:
+                    rwin = matched_slot.replay_win
+                else:
+                    rwin = record.receiver_relay_replay
                 if not rwin.check_and_update(seq_u32):
                     self.server.total_relay_replay_drops += 1
                     return
@@ -395,10 +564,22 @@ class RendezvousUdpGateway(asyncio.DatagramProtocol):
                     allowed_leg = cand.allow_legacy_rly2_sender if role == b"S" else cand.allow_legacy_rly2_receiver
                     if not allowed_leg:
                         continue
-                    exp_tag = cand.sender_relay_tag if role == b"S" else cand.receiver_relay_tag
-                    if hmac.compare_digest(tok_tag, exp_tag):
-                        record = cand
-                        break
+                    if role == b"S":
+                        if hmac.compare_digest(tok_tag, cand.sender_relay_tag):
+                            record = cand
+                            break
+                    else:
+                        for sl in list(cand.receiver_slots.values()):
+                            if hmac.compare_digest(tok_tag, sl.tag):
+                                record = cand
+                                matched_slot = sl
+                                slot_id = sl.slot_id
+                                break
+                        if record is not None:
+                            break
+                        if hmac.compare_digest(tok_tag, cand.receiver_relay_tag):
+                            record = cand
+                            break
                 if record is None:
                     self.server.total_relay_auth_failures += 1
                     return
@@ -418,48 +599,94 @@ class RendezvousUdpGateway(asyncio.DatagramProtocol):
 
             if role == b"S":
                 record.relay_sender_addr = addr
+                if slot_id > 0:
+                    record.sender_relay_multiplex = True
                 if inner == b"BIND":
                     self.transport.sendto(b"DAV_RLY_ACK", addr)
-                    if record.relay_receiver_addr or record.relay_receiver_addrs or record.http_receiver_queues:
+                    has_any_rx = bool(
+                        record.relay_receiver_addr
+                        or record.relay_receiver_addrs
+                        or record.http_receiver_queues
+                        or any(sl.has_active_relay for sl in record.receiver_slots.values())
+                    )
+                    if has_any_rx:
                         self.transport.sendto(b"DAV_RLY_PEER_READY", addr)
                 elif inner:
-                    targets = record.relay_receiver_addrs or (
-                        [record.relay_receiver_addr] if record.relay_receiver_addr else []
-                    )
-                    for r_addr in targets:
-                        try:
-                            self.transport.sendto(inner, r_addr)
+                    if slot_id > 0:
+                        # Roteamento unicast O(1) para o receptor do slot_id (zero amplificacao O(N^2))
+                        target_sl = record.receiver_slots.get(slot_id)
+                        if target_sl is not None:
+                            target_sl.last_active = time.time()
+                            if target_sl.udp_addr is not None:
+                                try:
+                                    self.transport.sendto(inner, target_sl.udp_addr)
+                                    record.relayed_packets += 1
+                                    self.server.total_relayed_packets += 1
+                                    self.server.total_relayed_bytes += len(inner)
+                                except OSError:
+                                    self.server.total_relay_drops += 1
+                            if target_sl.http_queues:
+                                drops = record.push_to_http_role("R", inner, target_slot_id=slot_id)
+                                self.server.total_relay_drops += drops
+                                record.relayed_packets += 1
+                                self.server.total_relayed_packets += 1
+                                self.server.total_relayed_bytes += len(inner)
+                    else:
+                        targets_set = list(record.relay_receiver_addrs)
+                        if record.relay_receiver_addr and record.relay_receiver_addr not in targets_set:
+                            targets_set.append(record.relay_receiver_addr)
+                        for sl in list(record.receiver_slots.values()):
+                            if sl.udp_addr and sl.udp_addr not in targets_set:
+                                targets_set.append(sl.udp_addr)
+                        for r_addr in targets_set:
+                            try:
+                                self.transport.sendto(inner, r_addr)
+                                record.relayed_packets += 1
+                                self.server.total_relayed_packets += 1
+                                self.server.total_relayed_bytes += len(inner)
+                            except OSError:
+                                self.server.total_relay_drops += 1
+                        if record.http_receiver_queues or any(sl.http_queues for sl in record.receiver_slots.values()):
+                            drops = record.push_to_http_role("R", inner, target_slot_id=0)
+                            self.server.total_relay_drops += drops
                             record.relayed_packets += 1
                             self.server.total_relayed_packets += 1
                             self.server.total_relayed_bytes += len(inner)
-                        except OSError:
-                            self.server.total_relay_drops += 1
-                    if record.http_receiver_queues:
-                        drops = record.push_to_http_role("R", inner)
-                        self.server.total_relay_drops += drops
-                        record.relayed_packets += 1
-                        self.server.total_relayed_packets += 1
-                        self.server.total_relayed_bytes += len(inner)
             elif role == b"R":
-                record.relay_receiver_addr = addr
-                if addr not in record.relay_receiver_addrs:
-                    if len(record.relay_receiver_addrs) >= 8:
-                        record.relay_receiver_addrs.pop(0)
-                    record.relay_receiver_addrs.append(addr)
+                if matched_slot is not None:
+                    is_new_relay_bind = not matched_slot.has_active_relay
+                    if is_new_relay_bind and record.active_relay_receiver_count() >= MAX_RELAY_RECEIVERS_PER_SESSION:
+                        self.server.total_relay_drops += 1
+                        return
+                    matched_slot.udp_addr = addr
+                    matched_slot.last_active = time.time()
+                else:
+                    record.relay_receiver_addr = addr
+                    if addr not in record.relay_receiver_addrs:
+                        if len(record.relay_receiver_addrs) >= MAX_RELAY_RECEIVERS_PER_SESSION:
+                            record.relay_receiver_addrs.pop(0)
+                        record.relay_receiver_addrs.append(addr)
+
                 if inner == b"BIND":
                     self.transport.sendto(b"DAV_RLY_ACK", addr)
                     if record.relay_sender_addr:
                         self.transport.sendto(b"DAV_RLY_PEER_READY", record.relay_sender_addr)
                 elif inner:
+                    eff_sid = matched_slot.slot_id if matched_slot is not None else slot_id
+                    out_to_sender = (
+                        _pack_ws_slot_frame(eff_sid, inner)
+                        if (record.sender_relay_multiplex and eff_sid > 0)
+                        else inner
+                    )
                     if record.relay_sender_addr:
                         try:
-                            self.transport.sendto(inner, record.relay_sender_addr)
+                            self.transport.sendto(out_to_sender, record.relay_sender_addr)
                             self.server.total_relayed_packets += 1
                             self.server.total_relayed_bytes += len(inner)
                         except OSError:
                             self.server.total_relay_drops += 1
                     if record.http_sender_queues:
-                        drops = record.push_to_http_role("S", inner)
+                        drops = record.push_to_http_role("S", out_to_sender)
                         self.server.total_relay_drops += drops
                         self.server.total_relayed_packets += 1
                         self.server.total_relayed_bytes += len(inner)
@@ -481,9 +708,9 @@ class RendezvousUdpGateway(asyncio.DatagramProtocol):
 
 
 class DavRendezvousServer:
-    """Servidor HTTP/SSE/WS-Relay Dual-Stack v3.6.0 acoplado ao RendezvousUdpGateway."""
+    """Servidor HTTP/SSE/WS-Relay Dual-Stack v3.7.0 acoplado ao RendezvousUdpGateway."""
 
-    VERSION = "3.6.0"
+    VERSION = "3.7.0"
 
     def __init__(
         self,
@@ -595,6 +822,7 @@ class DavRendezvousServer:
             "http_relay": True,
             "ws_relay": True,
             "relay_v3": True,
+            "relay_unicast_slots": True,
             "ed25519_auth": Ed25519PublicKey is not None,
             "unattended_mode": True,
             "strict_relay_auth": self.strict_relay_auth,
@@ -684,7 +912,11 @@ class DavRendezvousServer:
         return "127.0.0.1" if self.host in ("0.0.0.0", "127.0.0.1", "localhost", "::") else self.host
 
     @staticmethod
-    def _build_receiver_peer_dict(record: SessionRecord, client_version: str = "") -> dict:
+    def _build_receiver_peer_dict(
+        record: SessionRecord,
+        client_version: str = "",
+        relay_slot: int = 0,
+    ) -> dict:
         ver = client_version or record.receiver_version or "5.3.0"
         out: Dict[str, Any] = {
             "node_name": record.receiver_node,
@@ -697,6 +929,8 @@ class DavRendezvousServer:
             "client_version": ver,
             "legacy_peer": not _is_v54_or_newer(ver),
         }
+        if relay_slot > 0:
+            out["relay_slot"] = int(relay_slot)
         if record.receiver_public_ipv6:
             out["public_ipv6"] = record.receiver_public_ipv6
             out["public_ipv6_port"] = record.receiver_public_ipv6_port or record.receiver_local_port
@@ -720,28 +954,56 @@ class DavRendezvousServer:
             out["public_ipv6_port"] = record.sender_public_ipv6_port or record.sender_local_port
         return out
 
-    def _forward_from_http_relay(self, record: SessionRecord, role: str, raw_pkt: bytes) -> None:
+    def _forward_from_http_relay(
+        self,
+        record: SessionRecord,
+        role: str,
+        raw_pkt: bytes,
+        src_slot_id: int = 0,
+    ) -> None:
         record.last_active = time.time()
         record.relay_mode = True
         if role == "S":
-            drops = record.push_to_http_role("R", raw_pkt)
-            self.total_relay_drops += drops
-            if self._udp_gateway and self._udp_gateway.transport:
-                targets = record.relay_receiver_addrs or (
-                    [record.relay_receiver_addr] if record.relay_receiver_addr else []
-                )
-                for r_addr in targets:
-                    try:
-                        self._udp_gateway.transport.sendto(raw_pkt, r_addr)
-                    except OSError:
-                        self.total_relay_drops += 1
+            target_sid, payload = _unpack_ws_slot_frame(raw_pkt)
+            if target_sid > 0:
+                record.sender_relay_multiplex = True
+                target_sl = record.receiver_slots.get(target_sid)
+                if target_sl is not None:
+                    target_sl.last_active = time.time()
+                    drops = record.push_to_http_role("R", payload, target_slot_id=target_sid)
+                    self.total_relay_drops += drops
+                    if self._udp_gateway and self._udp_gateway.transport and target_sl.udp_addr is not None:
+                        try:
+                            self._udp_gateway.transport.sendto(payload, target_sl.udp_addr)
+                        except OSError:
+                            self.total_relay_drops += 1
+            else:
+                drops = record.push_to_http_role("R", raw_pkt, target_slot_id=0)
+                self.total_relay_drops += drops
+                if self._udp_gateway and self._udp_gateway.transport:
+                    targets = list(record.relay_receiver_addrs)
+                    if record.relay_receiver_addr and record.relay_receiver_addr not in targets:
+                        targets.append(record.relay_receiver_addr)
+                    for sl in list(record.receiver_slots.values()):
+                        if sl.udp_addr and sl.udp_addr not in targets:
+                            targets.append(sl.udp_addr)
+                    for r_addr in targets:
+                        try:
+                            self._udp_gateway.transport.sendto(raw_pkt, r_addr)
+                        except OSError:
+                            self.total_relay_drops += 1
             record.relayed_packets += 1
         else:
-            drops = record.push_to_http_role("S", raw_pkt)
+            out_to_sender = (
+                _pack_ws_slot_frame(src_slot_id, raw_pkt)
+                if (record.sender_relay_multiplex and src_slot_id > 0)
+                else raw_pkt
+            )
+            drops = record.push_to_http_role("S", out_to_sender)
             self.total_relay_drops += drops
             if self._udp_gateway and self._udp_gateway.transport and record.relay_sender_addr:
                 try:
-                    self._udp_gateway.transport.sendto(raw_pkt, record.relay_sender_addr)
+                    self._udp_gateway.transport.sendto(out_to_sender, record.relay_sender_addr)
                 except OSError:
                     self.total_relay_drops += 1
             record.relayed_packets += 1
@@ -753,6 +1015,7 @@ class DavRendezvousServer:
         record: SessionRecord,
         role: str,
         ws_key: str,
+        rx_slot: Optional[RelayReceiverSlot] = None,
     ) -> None:
         """WebSocket RFC 6455 stdlib puro para Blind Relay binario na porta HTTP/HTTPS."""
         sock = writer.get_extra_info("socket")
@@ -773,9 +1036,15 @@ class DavRendezvousServer:
         await writer.drain()
 
         my_q: asyncio.Queue = asyncio.Queue(maxsize=RELAY_QUEUE_MAXSIZE)
-        q_list = record.http_sender_queues if role == "S" else record.http_receiver_queues
+        if role == "S":
+            q_list = record.http_sender_queues
+        elif rx_slot is not None:
+            q_list = rx_slot.http_queues
+        else:
+            q_list = record.http_receiver_queues
         q_list.append(my_q)
         self.active_ws_relays += 1
+        src_sid = rx_slot.slot_id if rx_slot is not None else 0
 
         async def _ws_writer() -> None:
             while not writer.is_closing():
@@ -816,7 +1085,7 @@ class DavRendezvousServer:
                     await writer.drain()
                 elif opcode in (0x1, 0x2) and payload:
                     if record.allow_relay_packet():
-                        self._forward_from_http_relay(record, role, payload)
+                        self._forward_from_http_relay(record, role, payload, src_slot_id=src_sid)
                         self.total_relayed_packets += 1
                         self.total_relayed_bytes += len(payload)
                     else:
@@ -943,6 +1212,13 @@ class DavRendezvousServer:
                         self.total_relay_auth_failures += 1
                         await self._send_error_close(writer, 403, "Forbidden", "Token de relay invalido ou ausente")
                         return
+                    rx_slot = record.find_receiver_slot_by_token(r_tok) if role == "R" else None
+                    if role == "S" and headers.get("x-dav-relay-multiplex", "").strip() == "1":
+                        record.sender_relay_multiplex = True
+                    if role == "R" and rx_slot is not None and not rx_slot.has_active_relay:
+                        if record.active_relay_receiver_count() >= MAX_RELAY_RECEIVERS_PER_SESSION:
+                            await self._send_error_close(writer, 503, "Service Unavailable", "Limite de receptores em Relay atingido")
+                            return
                     sse_headers = (
                         "HTTP/1.1 200 OK\r\n"
                         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -955,7 +1231,12 @@ class DavRendezvousServer:
                     await writer.drain()
 
                     my_q: asyncio.Queue = asyncio.Queue(maxsize=RELAY_QUEUE_MAXSIZE)
-                    q_list = record.http_sender_queues if role == "S" else record.http_receiver_queues
+                    if role == "S":
+                        q_list = record.http_sender_queues
+                    elif rx_slot is not None:
+                        q_list = rx_slot.http_queues
+                    else:
+                        q_list = record.http_receiver_queues
                     q_list.append(my_q)
                     self.active_http_relays += 1
                     try:
@@ -994,6 +1275,10 @@ class DavRendezvousServer:
                         writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                         await writer.drain()
                         return
+                    rx_slot = record.find_receiver_slot_by_token(r_tok) if role == "R" else None
+                    if role == "S" and headers.get("x-dav-relay-multiplex", "").strip() == "1":
+                        record.sender_relay_multiplex = True
+                    src_sid = rx_slot.slot_id if rx_slot is not None else 0
                     off = 0
                     total_len = len(body_bytes)
                     while off + 2 <= total_len:
@@ -1003,7 +1288,7 @@ class DavRendezvousServer:
                             break
                         if record.allow_relay_packet():
                             chunk = body_bytes[off : off + plen]
-                            self._forward_from_http_relay(record, role, chunk)
+                            self._forward_from_http_relay(record, role, chunk, src_slot_id=src_sid)
                             self.total_relayed_packets += 1
                             self.total_relayed_bytes += plen
                         else:
@@ -1037,7 +1322,14 @@ class DavRendezvousServer:
                             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             await writer.drain()
                             return
-                        await self._handle_ws_relay(reader, writer, record, role, ws_key)
+                        rx_slot = record.find_receiver_slot_by_token(r_tok) if role == "R" else None
+                        if role == "S" and headers.get("x-dav-relay-multiplex", "").strip() == "1":
+                            record.sender_relay_multiplex = True
+                        if role == "R" and rx_slot is not None and not rx_slot.has_active_relay:
+                            if record.active_relay_receiver_count() >= MAX_RELAY_RECEIVERS_PER_SESSION:
+                                await self._send_error_close(writer, 503, "Service Unavailable", "Limite de receptores em Relay atingido")
+                                return
+                        await self._handle_ws_relay(reader, writer, record, role, ws_key, rx_slot=rx_slot)
                         return
                     writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     await writer.drain()
@@ -1195,23 +1487,41 @@ class DavRendezvousServer:
                         status_code = 403
                         resp_data = {"error": "Token invalido para peer_bye"}
                     else:
+                        bye_slot_id = 0
+                        bye_port = 0
                         if role == "R":
-                            # Remove endpoints UDP antigos desse IP para liberar relay rapidamente
-                            record.relay_receiver_addrs = [
-                                a for a in record.relay_receiver_addrs if _clean_ip(a[0]) != eff_client_ip
-                            ]
-                            if record.relay_receiver_addr and _clean_ip(record.relay_receiver_addr[0]) == eff_client_ip:
-                                record.relay_receiver_addr = record.relay_receiver_addrs[0] if record.relay_receiver_addrs else None
+                            matched_sl = record.find_receiver_slot_by_token(r_tok)
+                            if matched_sl is not None:
+                                bye_slot_id = matched_sl.slot_id
+                                bye_port = matched_sl.peer_port
+                                if matched_sl.udp_addr is not None:
+                                    record.relay_receiver_addrs = [
+                                        a for a in record.relay_receiver_addrs if a != matched_sl.udp_addr
+                                    ]
+                                    if record.relay_receiver_addr == matched_sl.udp_addr:
+                                        record.relay_receiver_addr = (
+                                            record.relay_receiver_addrs[0] if record.relay_receiver_addrs else None
+                                        )
+                                record.receiver_slots.pop(matched_sl.slot_id, None)
+                            else:
+                                # Fallback legado sem token por slot
+                                record.relay_receiver_addrs = [
+                                    a for a in record.relay_receiver_addrs if _clean_ip(a[0]) != eff_client_ip
+                                ]
+                                if record.relay_receiver_addr and _clean_ip(record.relay_receiver_addr[0]) == eff_client_ip:
+                                    record.relay_receiver_addr = record.relay_receiver_addrs[0] if record.relay_receiver_addrs else None
                         if len(record.bye_events) >= 32:
                             record.bye_events.pop(0)
                         record.bye_events.append({
                             "status": "peer_bye",
                             "role": role,
                             "peer_ip": eff_client_ip,
+                            "peer_port": bye_port,
+                            "relay_slot": bye_slot_id,
                             "ts": round(time.time(), 3),
                         })
                         record.pair_event.set()
-                        resp_data = {"status": "notified"}
+                        resp_data = {"status": "notified", "relay_slot": bye_slot_id}
 
                 # ── 3. Registro do No Transmissor (POST /p2p/register) ──
                 elif method == "POST" and (raw_path == "/p2p/register" or raw_path.endswith("/register")):
@@ -1489,7 +1799,19 @@ class DavRendezvousServer:
                                 record.receiver_candidates = candidates
                                 record.receiver_nat_type = nat_type
                                 record.receiver_version = client_version
-                                peer_entry = self._build_receiver_peer_dict(record, client_version=client_version)
+                                rx_slot = record.allocate_receiver_slot(
+                                    peer_ip=effective_pub_ip,
+                                    peer_port=public_port,
+                                    is_legacy=(rx_proto < 3),
+                                )
+                                # Preserva atributo legado para compatibilidade de testes single-receiver
+                                record.receiver_relay_token = rx_slot.token
+                                record.receiver_relay_tag = rx_slot.tag
+                                peer_entry = self._build_receiver_peer_dict(
+                                    record,
+                                    client_version=client_version,
+                                    relay_slot=rx_slot.slot_id,
+                                )
                                 if len(record.paired_receivers) >= 32:
                                     record.paired_receivers.pop(0)
                                 record.paired_receivers.append(peer_entry)
@@ -1498,23 +1820,25 @@ class DavRendezvousServer:
                                 record.pair_event.set()
 
                                 logger.info(
-                                    f"Receptor pareado [pin_id={_pin_log_id(clean_pin)}, proto=rly{rx_proto}] -> "
+                                    f"Receptor pareado [pin_id={_pin_log_id(clean_pin)}, slot={rx_slot.slot_id}, proto=rly{rx_proto}] -> "
                                     f"WAN {effective_pub_ip}:{public_port} ({nat_type})"
                                 )
                                 resp_data = {
                                     "status": "paired",
                                     "pin": raw_pin,
                                     "mode": record.mode,
-                                    "relay_token": record.receiver_relay_token,
+                                    "relay_token": rx_slot.token,
                                     "relay_proto": rx_proto,
+                                    "relay_slot": rx_slot.slot_id,
                                     "session_seed": record.session_seed,
                                     "your_public_ip": effective_pub_ip,
                                     "peer": self._build_sender_peer_dict(record),
                                     "relay": {
                                         "host": relay_host,
                                         "port": self.stun_port,
-                                        "token": record.receiver_relay_token,
+                                        "token": rx_slot.token,
                                         "proto": rx_proto,
+                                        "slot_id": rx_slot.slot_id,
                                     },
                                 }
                                 if record.mode == "unattended" and record.auth_salt:

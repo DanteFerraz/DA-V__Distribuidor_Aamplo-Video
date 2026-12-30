@@ -1102,6 +1102,8 @@ class P2PChannelClient:
                     r_info["token"] = res_data["relay_token"]
                 if res_data.get("relay_proto") and not r_info.get("proto"):
                     r_info["proto"] = int(res_data["relay_proto"])
+                if res_data.get("relay_slot") and not r_info.get("slot_id"):
+                    r_info["slot_id"] = int(res_data["relay_slot"])
                 res_data["relay"] = r_info
                 return res_data
 

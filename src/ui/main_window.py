@@ -12,6 +12,7 @@ Shell principal de tela unica em vidro translucido sobre gradiente mint-teal:
 - Folhas sobrepostas translucidas com todos os controles avancados, TUPA, LAN e Diagnosticos
 """
 
+import collections
 import os
 import platform
 import re
@@ -29,6 +30,7 @@ from src.dav.kernel.contracts import (
     EVENT_GAMEPAD_RUMBLE_ACK,
     EVENT_PEER_APPROVAL_REQUEST,
     EVENT_PEER_DISCONNECTED,
+    EVENT_PEER_ROSTER_CHANGED,
     EVENT_REMOTE_CLIPBOARD,
     EVENT_REMOTE_FILE_STATUS,
     EVENT_REMOTE_INPUT_METRICS,
@@ -41,6 +43,7 @@ from src.dav.kernel.registry import ModuleRegistry
 from src.dav.modules.audio.service import AudioService
 from src.dav.modules.remote_desktop.autostart import set_autostart_enabled
 from src.dav.modules.remote_desktop.function_registry import FunctionRegistry
+from src.dav.modules.remote_desktop.hotkey_config import HotkeyConfig, HotkeyConfigStore
 from src.dav.modules.remote_desktop.unattended_store import (
     UnattendedConfigStore,
     UnattendedSecretBundle,
@@ -67,6 +70,7 @@ from src.dav.modules.transport_p2p.signaling_client import P2PChannelClient
 from src.dav.modules.universal_input.service import UniversalInputService
 from src.ui.audio_sink import DesktopAudioPlayer
 from src.ui.bridge import DecodeWorker, EngineBridge, find_available_port
+from src.ui.hotkey_manager import DavHotkeyManager, build_wayland_niri_snippet
 from src.ui.glass import paint as glass_paint
 from src.ui.glass import tokens as T
 from src.ui.glass.nav_pill import FloatingNavPill
@@ -146,6 +150,7 @@ class DavMainWindow(QMainWindow):
     security_lockout_signal = Signal(dict)
     unattended_peer_connected_signal = Signal(dict)
     peer_disconnected_signal = Signal(dict)
+    peer_roster_signal = Signal(list)
     presence_wake_signal = Signal(dict)
     presence_peer_bye_signal = Signal(dict)
 
@@ -224,9 +229,17 @@ class DavMainWindow(QMainWindow):
         self._tray_icon: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
         self._tray_action_standby: Optional[QAction] = None
+        self._tray_action_toggle_kb: Optional[QAction] = None
+        self._tray_action_toggle_ms: Optional[QAction] = None
         self._unattended_session_active: bool = False
         self._presence_agent: Optional[UnattendedPresenceAgent] = None
+        self._approval_queue: collections.deque = collections.deque(maxlen=8)
+        self._active_approval_dlg: Optional[HostApprovalDialog] = None
+        self._pending_approval_ips: set = set()
         self.unattended_store = UnattendedConfigStore()
+        self.hotkey_store = HotkeyConfigStore()
+        self.hotkey_config: HotkeyConfig = self.hotkey_store.load()
+        self.hotkey_manager: Optional[DavHotkeyManager] = None
         self.function_registry = FunctionRegistry(
             store=self.unattended_store,
             module_registry=self.kernel,
@@ -280,6 +293,7 @@ class DavMainWindow(QMainWindow):
         self.security_lockout_signal.connect(self._on_security_lockout)
         self.unattended_peer_connected_signal.connect(self._on_unattended_peer_connected)
         self.peer_disconnected_signal.connect(self._on_peer_disconnected_event)
+        self.peer_roster_signal.connect(self._on_peer_roster_event)
         self.presence_wake_signal.connect(self._on_presence_wake_requested)
         self.presence_peer_bye_signal.connect(self._on_presence_peer_bye)
         self.tupa_checker.start(lambda snap: self.tupa_metrics_signal.emit(snap))
@@ -301,6 +315,10 @@ class DavMainWindow(QMainWindow):
         self.engine.bus.subscribe(
             EVENT_PEER_DISCONNECTED,
             lambda info: self.peer_disconnected_signal.emit(dict(info or {})),
+        )
+        self.engine.bus.subscribe(
+            EVENT_PEER_ROSTER_CHANGED,
+            lambda roster: self.peer_roster_signal.emit(list(roster or [])),
         )
 
         self._init_ui()
@@ -464,6 +482,9 @@ class DavMainWindow(QMainWindow):
         self.settings_sheet.copy_host_id_requested.connect(self._copy_unattended_host_id)
         self.settings_sheet.tray_mode_toggled.connect(self._on_tray_mode_toggled)
         self.settings_sheet.autostart_toggled.connect(self._on_autostart_toggled)
+        self.settings_sheet.hotkeys_saved.connect(self._on_hotkeys_saved)
+        self.settings_sheet.hotkeys_reset_requested.connect(self._on_hotkeys_reset)
+        self.settings_sheet.copy_wayland_hotkey_snippet_requested.connect(self._copy_wayland_hotkey_snippet)
 
         self.stats_sheet = StatsSheet(parent=self.central_host)
         self.stats_sheet.hide()
@@ -473,8 +494,11 @@ class DavMainWindow(QMainWindow):
         self.view_discovery = self.stats_sheet.view_discovery
         self.view_workspace = self.stats_sheet.view_workspace
         self.view_troubleshoot = self.stats_sheet.view_troubleshoot
+        self.peer_roster_widget = self.view_workspace.peer_roster_widget
         self.gamepad_tester = self.view_workspace.gamepad_tester
 
+        self.peer_roster_widget.peer_perms_changed.connect(self._on_peer_granular_perms_changed)
+        self.peer_roster_widget.peer_disconnect_requested.connect(self._on_peer_disconnect_requested)
         self.view_workspace.send_file_requested.connect(self._send_p2p_file)
         self.view_workspace.shell_command_submitted.connect(self._send_remote_shell_cmd)
         self.gamepad_tester.test_remote_rumble_requested.connect(self._on_test_remote_rumble_clicked)
@@ -515,6 +539,26 @@ class DavMainWindow(QMainWindow):
         except Exception:
             pass
 
+        # Gerenciador de hotkeys singulares (0% CPU) + IPC autenticado (--ctl)
+        try:
+            self.hotkey_manager = DavHotkeyManager(
+                self,
+                self.hotkey_config,
+                on_ctl_command=self._handle_ipc_ctl_command,
+                enable_ipc=(os.environ.get("DAV_HEADLESS_SYNTHETIC") != "1"),
+            )
+            self.hotkey_manager.host_keyboard_toggled.connect(self._toggle_host_keyboard_permission)
+            self.hotkey_manager.host_mouse_toggled.connect(self._toggle_host_mouse_permission)
+            self.hotkey_manager.viewer_keyboard_toggled.connect(self._toggle_viewer_keyboard_control)
+            self.hotkey_manager.viewer_mouse_toggled.connect(self._toggle_viewer_mouse_control)
+            self.engine.set_protected_host_combos(list(self.hotkey_config.protected_host_hid_combos()))
+            self.settings_sheet.load_hotkey_config(
+                self.hotkey_config,
+                status_text=self.hotkey_manager.backend_status_text(),
+            )
+        except Exception as exc:
+            self._append_log("WARN", f"[Hotkeys] Falha ao iniciar gerenciador de atalhos: {exc}")
+
         cb = QApplication.clipboard()
         if cb is not None:
             try:
@@ -524,7 +568,12 @@ class DavMainWindow(QMainWindow):
 
         init_perms = self.engine.get_remote_permissions()
         self.settings_sheet.sync_remote_permissions(init_perms)
-        self.page_sender.set_interactive_state(False, admin_elevated=bool(init_perms.get("admin_elevated")))
+        init_interactive = bool(
+            init_perms.get("allow_keyboard")
+            or init_perms.get("allow_mouse")
+            or init_perms.get("allow_input")
+        )
+        self.page_sender.set_interactive_state(init_interactive, admin_elevated=bool(init_perms.get("admin_elevated")))
 
         self._set_mode("viewer")
         self._sync_layout_geometry()
@@ -638,17 +687,21 @@ class DavMainWindow(QMainWindow):
         if not self.video_canvas.host_allows_input:
             self._append_log("WARN", "O Transmissor ainda não habilitou o Modo Interativo nesta sessão.")
             return
-        self.video_canvas.remote_control_enabled = not self.video_canvas.remote_control_enabled
-        if not self.video_canvas.remote_control_enabled:
+        turning_on = not self.video_canvas.remote_control_enabled
+        if turning_on:
+            self.video_canvas.remote_keyboard_enabled = bool(self.video_canvas.host_allows_keyboard)
+            self.video_canvas.remote_mouse_enabled = bool(self.video_canvas.host_allows_mouse)
+            self.video_canvas.setFocus()
+        else:
+            self.video_canvas.remote_keyboard_enabled = False
+            self.video_canvas.remote_mouse_enabled = False
             from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket
 
             self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_ALL))
-        else:
-            self.video_canvas.setFocus()
         self._sync_overlay_controls_state()
         self.video_canvas.update()
-        state_lbl = "ATIVADO" if self.video_canvas.remote_control_enabled else "PAUSADO"
-        self._append_log("INFO", f"Controle remoto de mouse e teclado {state_lbl}.")
+        state_lbl = "ATIVADO" if turning_on else "PAUSADO"
+        self._append_log("INFO", f"Controle remoto de teclado e mouse {state_lbl}.")
 
     def _on_overlay_gamepad_clicked(self):
         if self.mode == "sender":
@@ -811,6 +864,17 @@ class DavMainWindow(QMainWindow):
             act_cfg.triggered.connect(self._open_unattended_config_dialog)
 
             menu.addSeparator()
+            kb_hk = self.hotkey_config.host_toggle_keyboard or "Sem atalho"
+            ms_hk = self.hotkey_config.host_toggle_mouse or "Sem atalho"
+            act_kb = menu.addAction(f"Teclado Remoto ({kb_hk})")
+            act_kb.setCheckable(True)
+            act_kb.triggered.connect(lambda checked: self._set_host_keyboard_permission(bool(checked)))
+
+            act_ms = menu.addAction(f"Mouse Remoto ({ms_hk})")
+            act_ms.setCheckable(True)
+            act_ms.triggered.connect(lambda checked: self._set_host_mouse_permission(bool(checked)))
+
+            menu.addSeparator()
             act_quit = menu.addAction("Sair Completamente")
             act_quit.triggered.connect(self._quit_from_tray)
 
@@ -821,6 +885,8 @@ class DavMainWindow(QMainWindow):
             self._tray_icon = tray
             self._tray_menu = menu
             self._tray_action_standby = act_standby
+            self._tray_action_toggle_kb = act_kb
+            self._tray_action_toggle_ms = act_ms
             if bool(self.unattended_store.get_public_status().get("background_tray", False)):
                 app = QApplication.instance()
                 if app is not None:
@@ -840,6 +906,20 @@ class DavMainWindow(QMainWindow):
                 self._tray_action_standby.setText("Encerrar Transmissao Ativa")
             else:
                 self._tray_action_standby.setText("Ativar Presenca Nao Supervisionada")
+        if self._tray_action_toggle_kb is not None or self._tray_action_toggle_ms is not None:
+            perms_now = self.engine.get_remote_permissions()
+            kb_hk = self.hotkey_config.host_toggle_keyboard or "Sem atalho"
+            ms_hk = self.hotkey_config.host_toggle_mouse or "Sem atalho"
+            if self._tray_action_toggle_kb is not None:
+                self._tray_action_toggle_kb.setText(f"Teclado Remoto ({kb_hk})")
+                self._tray_action_toggle_kb.setChecked(
+                    bool(perms_now.get("allow_keyboard", perms_now.get("allow_input", False)))
+                )
+            if self._tray_action_toggle_ms is not None:
+                self._tray_action_toggle_ms.setText(f"Mouse Remoto ({ms_hk})")
+                self._tray_action_toggle_ms.setChecked(
+                    bool(perms_now.get("allow_mouse", perms_now.get("allow_input", False)))
+                )
         if self._tray_icon is not None:
             if self.is_sending and self._unattended_session_active and self._approved_peer_count > 0:
                 tip = f"DA-V: Sessao Ativa ({self._approved_peer_count} cliente(s) · ID {host_id})"
@@ -1061,6 +1141,9 @@ class DavMainWindow(QMainWindow):
         self._unattended_session_active = False
         self._approved_peer_count = 0
         self._approved_peer_label = ""
+        self._clear_pending_approvals()
+        if hasattr(self, "peer_roster_widget"):
+            self.peer_roster_widget.update_roster([])
         self.settings_sheet.set_sending_state(False)
         self.page_sender.set_sending_state(False)
         self.nav_pill.set_live(False)
@@ -1190,9 +1273,10 @@ class DavMainWindow(QMainWindow):
     def _on_presence_peer_bye(self, evt: dict) -> None:
         if self._is_closing:
             return
-        if self.is_sending and self._unattended_session_active:
+        if self.is_sending:
             peer_ip = str(evt.get("peer_ip") or "")
-            self.engine.notify_peer_bye_by_ip(peer_ip)
+            relay_slot_id = int(evt.get("relay_slot") or 0)
+            self.engine.notify_peer_bye_by_ip(peer_ip, relay_slot_id=relay_slot_id)
 
     def _start_unattended_standby_sender(self) -> bool:
         """Mantido por retrocompatibilidade: ativa a presenca passiva leve sem subprocesso ocioso."""
@@ -1254,19 +1338,65 @@ class DavMainWindow(QMainWindow):
             f"[P2P] Cliente desconectado ({reason}). Usuarios restantes na sessao: {self._approved_peer_count}.",
         )
 
+    def _clear_pending_approvals(self) -> None:
+        self._approval_queue.clear()
+        self._pending_approval_ips.clear()
+        dlg = self._active_approval_dlg
+        self._active_approval_dlg = None
+        if dlg is not None:
+            try:
+                dlg.close()
+                dlg.deleteLater()
+            except Exception:
+                pass
+
     @Slot(dict)
     def _on_peer_approval_request(self, info: dict):
         if self._is_closing or not self.is_sending:
             return
         peer_id = str(info.get("peer_id") or "peer:primary")
-        peer_name = str(info.get("node_name") or "Convidado Remoto")
-        endpoint = str(info.get("endpoint") or info.get("ip") or "desconhecido")
-        mode = str(info.get("mode") or "P2P")
-        sas_code = str(info.get("sas_code") or "---")
+        src_ip = str(info.get("ip") or info.get("endpoint") or "unknown").split(":")[0]
+        legacy_peer = bool(info.get("legacy_peer", False))
 
         if os.environ.get("DAV_HEADLESS_SYNTHETIC") == "1":
-            self.engine.approve_peer(peer_id)
+            perms = self.engine.get_remote_permissions()
+            default_grant = (not legacy_peer) and bool(
+                perms.get("allow_keyboard") or perms.get("allow_mouse") or perms.get("allow_input")
+            )
+            self.engine.approve_peer(peer_id, grant_control=default_grant)
             return
+
+        # Anti-flood: 1 solicitacao pendente por IP e teto de 8 na fila
+        if src_ip in self._pending_approval_ips or len(self._approval_queue) >= 8:
+            self.engine.reject_peer(peer_id, block_ip=False)
+            self._append_log("WARN", f"[Seguranca] Solicitacao duplicada/excedente recusada ({src_ip}).")
+            return
+
+        self._pending_approval_ips.add(src_ip)
+        req_copy = dict(info)
+        req_copy["_src_ip"] = src_ip
+        self._approval_queue.append(req_copy)
+        self._process_next_approval_dialog()
+
+    def _process_next_approval_dialog(self) -> None:
+        if self._is_closing or not self.is_sending:
+            self._clear_pending_approvals()
+            return
+        if self._active_approval_dlg is not None or not self._approval_queue:
+            return
+
+        info = self._approval_queue.popleft()
+        peer_id = str(info.get("peer_id") or "peer:primary")
+        peer_name = str(info.get("node_name") or "Convidado Remoto")
+        endpoint = str(info.get("endpoint") or info.get("ip") or "desconhecido")
+        src_ip = str(info.get("_src_ip") or "")
+        mode = str(info.get("mode") or "P2P")
+        sas_code = str(info.get("sas_code") or "---")
+        legacy_peer = bool(info.get("legacy_peer", False))
+        perms = self.engine.get_remote_permissions()
+        default_grant = (not legacy_peer) and bool(
+            perms.get("allow_keyboard") or perms.get("allow_mouse") or perms.get("allow_input")
+        )
 
         dlg = HostApprovalDialog(
             peer_name=peer_name,
@@ -1275,65 +1405,118 @@ class DavMainWindow(QMainWindow):
             sas_code=sas_code,
             timeout_sec=30,
             parent=self,
-            legacy_peer=bool(info.get("legacy_peer", False)),
+            legacy_peer=legacy_peer,
             peer_version=str(info.get("client_version") or ""),
+            default_grant_control=default_grant,
         )
-        dlg.exec()
-        if dlg.decision == HostApprovalDialog.DECISION_APPROVE:
-            self.engine.approve_peer(peer_id)
-            self._approved_peer_count += 1
-            self._approved_peer_label = peer_name
-            self._sync_host_banner()
-            self._append_log(
-                "SUCCESS",
-                f"[Seguranca] Acesso aprovado pelo Host para '{peer_name}' ({endpoint} | SAS {sas_code}).",
-            )
-        else:
-            block_ip = dlg.decision == HostApprovalDialog.DECISION_BLOCK
-            self.engine.reject_peer(peer_id, block_ip=block_ip)
-            self._append_log(
-                "WARN",
-                f"[Seguranca] Acesso recusado para '{peer_name}' ({endpoint})"
-                + (" — IP bloqueado temporariamente." if block_ip else "."),
-            )
+        self._active_approval_dlg = dlg
+
+        def _on_finished(_result: int) -> None:
+            if self._active_approval_dlg is dlg:
+                self._active_approval_dlg = None
+            self._pending_approval_ips.discard(src_ip)
+            if not self._is_closing and self.is_sending:
+                if dlg.decision == HostApprovalDialog.DECISION_APPROVE:
+                    grant_ctl = bool(dlg.grant_control)
+                    self.engine.approve_peer(peer_id, grant_control=grant_ctl)
+                    self._approved_peer_count += 1
+                    self._approved_peer_label = peer_name
+                    self._sync_host_banner()
+                    self._update_tray_visuals()
+                    ctl_txt = "Teclado + Mouse" if grant_ctl else "Somente Video"
+                    self._append_log(
+                        "SUCCESS",
+                        f"[Seguranca] Acesso aprovado pelo Host para '{peer_name}' "
+                        f"({endpoint} | SAS {sas_code} | {ctl_txt}).",
+                    )
+                else:
+                    block_ip = dlg.decision == HostApprovalDialog.DECISION_BLOCK
+                    self.engine.reject_peer(peer_id, block_ip=block_ip)
+                    self._append_log(
+                        "WARN",
+                        f"[Seguranca] Acesso recusado para '{peer_name}' ({endpoint})"
+                        + (" — IP bloqueado temporariamente." if block_ip else "."),
+                    )
+            dlg.deleteLater()
+            QTimer.singleShot(0, self._process_next_approval_dialog)
+
+        dlg.finished.connect(_on_finished)
+        dlg.open()
 
     @Slot(dict)
     def _on_security_lockout(self, info: dict):
         if self._is_closing:
             return
         src_ip = str(info.get("ip") or "desconhecido")
-        self._append_log(
-            "WARN",
-            f"[Seguranca] Multiplas falhas de autenticacao PAKE de {src_ip}. "
-            "IP bloqueado por 5 minutos e PIN rotacionado.",
-        )
-        self._regenerate_pin()
-
-    def _on_sender_interactive_toggled(self, enabled: bool):
-        # Politica Anti-RAT: NUNCA ativa Clipboard nem Shell nem UAC automaticamente
-        snap = self.engine.set_remote_permissions(
-            allow_input=enabled,
-            allow_gamepad=enabled,
-            allow_files=enabled,
-            allow_clipboard=False if not enabled else None,
-        )
-        self.settings_sheet.sync_remote_permissions(snap)
-        self.page_sender.set_interactive_state(enabled, admin_elevated=bool(snap.get("admin_elevated")))
-        self._sync_overlay_controls_state()
-        self._sync_host_banner()
-        if enabled:
+        has_active_peers = bool(info.get("has_active_peers") or self._approved_peer_count > 0)
+        if not self._unattended_session_active and not has_active_peers:
             self._append_log(
-                "SUCCESS",
-                "[Modo Interativo] Controle de mouse/teclado, controles e arquivos ativados "
-                "(Ctrl+Alt+Shift+Esc revoga tudo; elevacao Admin somente por clique manual).",
+                "WARN",
+                f"[Seguranca] Multiplas falhas de autenticacao PAKE de {src_ip}. "
+                "IP bloqueado por 5 minutos e PIN rotacionado.",
             )
+            self._regenerate_pin()
         else:
-            self._append_log("INFO", "[Modo Interativo] Sessao retornou para Somente Visualizacao.")
+            self._append_log(
+                "WARN",
+                f"[Seguranca] Multiplas falhas de autenticacao PAKE de {src_ip}. "
+                "IP bloqueado por 5 minutos; sessoes ja autenticadas preservadas.",
+            )
 
-    def _on_granular_perms_changed(self, perms: dict):
-        snap = self.engine.set_remote_permissions(**perms)
+    @Slot(list)
+    def _on_peer_roster_event(self, roster: list):
+        if self._is_closing:
+            return
+        self.peer_roster_widget.update_roster(roster)
+        self._approved_peer_count = len(roster)
+        if roster:
+            self._approved_peer_label = str(roster[0].get("node_name") or "")
+        else:
+            self._approved_peer_label = ""
+        self._sync_host_banner()
+        self._update_tray_visuals()
+
+    def _on_peer_granular_perms_changed(self, peer_id: str, perms: dict):
+        self.engine.set_peer_permissions(peer_id, **perms)
+        self._append_log("INFO", f"[Multi-Peer] Permissoes atualizadas para {peer_id}.")
+
+    def _on_peer_disconnect_requested(self, peer_id: str):
+        self.engine.disconnect_peer(peer_id, reason="host_kick")
+        self._append_log("WARN", f"[Multi-Peer] Peer {peer_id} desconectado manualmente pelo Host.")
+
+    # ------------------------------------------------------------------------
+    # HOTKEYS SINGULARES (TECLADO / MOUSE) & IPC --ctl
+    # ------------------------------------------------------------------------
+    def _set_host_keyboard_permission(self, enabled: bool) -> Dict[str, bool]:
+        snap = self.engine.set_remote_permissions(allow_keyboard=bool(enabled))
+        self._apply_host_perm_snapshot_to_ui(snap)
+        state = "ATIVADO" if snap.get("allow_keyboard") else "DESATIVADO"
+        self.page_sender.flash_message(f"Teclado remoto {state}", error=not snap.get("allow_keyboard"))
+        self._append_log("INFO", f"[Atalho Host] Teclado remoto {state}.")
+        return snap
+
+    def _toggle_host_keyboard_permission(self) -> None:
+        cur = bool(self.engine.get_remote_permissions().get("allow_keyboard", False))
+        self._set_host_keyboard_permission(not cur)
+
+    def _set_host_mouse_permission(self, enabled: bool) -> Dict[str, bool]:
+        snap = self.engine.set_remote_permissions(allow_mouse=bool(enabled))
+        self._apply_host_perm_snapshot_to_ui(snap)
+        state = "ATIVADO" if snap.get("allow_mouse") else "DESATIVADO"
+        self.page_sender.flash_message(f"Mouse remoto {state}", error=not snap.get("allow_mouse"))
+        self._append_log("INFO", f"[Atalho Host] Mouse remoto {state}.")
+        return snap
+
+    def _toggle_host_mouse_permission(self) -> None:
+        cur = bool(self.engine.get_remote_permissions().get("allow_mouse", False))
+        self._set_host_mouse_permission(not cur)
+
+    def _apply_host_perm_snapshot_to_ui(self, snap: Dict[str, bool]) -> None:
+        self.settings_sheet.sync_remote_permissions(snap)
         any_interactive = bool(
-            snap.get("allow_input")
+            snap.get("allow_keyboard")
+            or snap.get("allow_mouse")
+            or snap.get("allow_input")
             or snap.get("allow_gamepad")
             or snap.get("allow_clipboard")
             or snap.get("allow_files")
@@ -1342,6 +1525,137 @@ class DavMainWindow(QMainWindow):
         self.page_sender.set_interactive_state(any_interactive, admin_elevated=bool(snap.get("admin_elevated")))
         self._sync_overlay_controls_state()
         self._sync_host_banner()
+        self._update_tray_visuals()
+
+    def _toggle_viewer_keyboard_control(self) -> None:
+        if not self.is_receiving:
+            return
+        if not self.video_canvas.host_allows_keyboard:
+            self._append_log("WARN", "[Atalho Espectador] O Host bloqueou o teclado remoto nesta sessao.")
+            return
+        new_state = not self.video_canvas.remote_keyboard_enabled
+        self.video_canvas.remote_keyboard_enabled = new_state
+        if not new_state:
+            from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket
+
+            self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_KEYBOARD))
+        self._sync_overlay_controls_state()
+        self.video_canvas.update()
+        self._append_log("INFO", f"[Atalho Espectador] Envio de teclado remoto {'ATIVADO' if new_state else 'PAUSADO'}.")
+
+    def _toggle_viewer_mouse_control(self) -> None:
+        if not self.is_receiving:
+            return
+        if not self.video_canvas.host_allows_mouse:
+            self._append_log("WARN", "[Atalho Espectador] O Host bloqueou o mouse remoto nesta sessao.")
+            return
+        new_state = not self.video_canvas.remote_mouse_enabled
+        self.video_canvas.remote_mouse_enabled = new_state
+        if not new_state:
+            from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket
+
+            self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_MOUSE))
+        self._sync_overlay_controls_state()
+        self.video_canvas.update()
+        self._append_log("INFO", f"[Atalho Espectador] Envio de mouse remoto {'ATIVADO' if new_state else 'PAUSADO'}.")
+
+    def _handle_ipc_ctl_command(self, cmd: str) -> Dict[str, object]:
+        if cmd == "toggle-keyboard":
+            perms = self._set_host_keyboard_permission(
+                not bool(self.engine.get_remote_permissions().get("allow_keyboard", False))
+            )
+        elif cmd == "enable-keyboard":
+            perms = self._set_host_keyboard_permission(True)
+        elif cmd == "disable-keyboard":
+            perms = self._set_host_keyboard_permission(False)
+        elif cmd == "toggle-mouse":
+            perms = self._set_host_mouse_permission(
+                not bool(self.engine.get_remote_permissions().get("allow_mouse", False))
+            )
+        elif cmd == "enable-mouse":
+            perms = self._set_host_mouse_permission(True)
+        elif cmd == "disable-mouse":
+            perms = self._set_host_mouse_permission(False)
+        elif cmd == "revoke-all":
+            self._on_panic_revoke_remote()
+            perms = self.engine.get_remote_permissions()
+        else:
+            perms = self.engine.get_remote_permissions()
+        return {
+            "ok": True,
+            "cmd": cmd,
+            "is_sending": self.is_sending,
+            "peers": self._approved_peer_count,
+            "permissions": perms,
+        }
+
+    def _on_hotkeys_saved(self, payload: dict) -> None:
+        try:
+            cfg = HotkeyConfig.from_dict(payload)
+            saved = self.hotkey_store.save(cfg)
+            self.hotkey_config = saved
+            status_txt = ""
+            if self.hotkey_manager is not None:
+                status_txt = self.hotkey_manager.apply_config(saved)
+            self.engine.set_protected_host_combos(list(saved.protected_host_hid_combos()))
+            self.settings_sheet.load_hotkey_config(saved, status_text=status_txt or "Atalhos salvos.")
+            self._update_tray_visuals()
+            self._append_log("SUCCESS", f"[Hotkeys] Atalhos salvos e aplicados ({status_txt}).")
+        except Exception as exc:
+            self.settings_sheet.set_hotkey_status(f"Erro ao salvar atalhos: {exc}", error=True)
+            self._append_log("ERROR", f"[Hotkeys] Erro ao salvar configuracao: {exc}")
+
+    def _on_hotkeys_reset(self) -> None:
+        saved = self.hotkey_store.reset_defaults()
+        self.hotkey_config = saved
+        status_txt = self.hotkey_manager.apply_config(saved) if self.hotkey_manager is not None else ""
+        self.engine.set_protected_host_combos(list(saved.protected_host_hid_combos()))
+        self.settings_sheet.load_hotkey_config(saved, status_text=status_txt or "Atalhos restaurados.")
+        self._update_tray_visuals()
+        self._append_log("INFO", "[Hotkeys] Atalhos restaurados para os valores padrao da v5.4.")
+
+    def _copy_wayland_hotkey_snippet(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(build_wayland_niri_snippet())
+        self.settings_sheet.set_hotkey_status(
+            "Snippet Wayland/Niri/Hyprland ('dav --ctl') copiado para a area de transferencia.",
+            error=False,
+        )
+        self._append_log("INFO", "[Hotkeys] Snippet Wayland/Niri/Hyprland copiado.")
+
+    def _on_sender_interactive_toggled(self, enabled: bool):
+        # Politica v5.4+: toggle principal controla APENAS Teclado e Mouse.
+        # Arquivos, Clipboard, Gamepads, Shell e Admin permanecem bloqueados ate liberacao manual.
+        if enabled:
+            snap = self.engine.set_remote_permissions(
+                allow_input=True,
+                allow_keyboard=True,
+                allow_mouse=True,
+            )
+        else:
+            snap = self.engine.set_remote_permissions(
+                allow_input=False,
+                allow_keyboard=False,
+                allow_mouse=False,
+                allow_gamepad=False,
+                allow_files=False,
+                allow_clipboard=False,
+            )
+        self._apply_host_perm_snapshot_to_ui(snap)
+        if enabled:
+            self._append_log(
+                "SUCCESS",
+                "[Controle Remoto] Teclado e mouse remotos ativados "
+                "(arquivos, clipboard, gamepads e Admin permanecem bloqueados ate liberacao manual; "
+                "Ctrl+Alt+Shift+Esc revoga tudo).",
+            )
+        else:
+            self._append_log("INFO", "[Controle Remoto] Sessao retornou para Somente Visualizacao.")
+
+    def _on_granular_perms_changed(self, perms: dict):
+        snap = self.engine.set_remote_permissions(**perms)
+        self._apply_host_perm_snapshot_to_ui(snap)
 
     def _request_admin_elevation(self, auto_triggered: bool = False):
         if self.engine.is_remote_admin_elevated():
@@ -1368,9 +1682,13 @@ class DavMainWindow(QMainWindow):
 
     def _on_panic_revoke_remote(self):
         snap = self.engine.panic_revoke_remote()
+        if self.hotkey_manager is not None:
+            self.hotkey_manager.notify_panic_triggered()
         self.settings_sheet.sync_remote_permissions(snap)
         self.page_sender.set_interactive_state(False, admin_elevated=bool(snap.get("admin_elevated")))
+        self._sync_overlay_controls_state()
         self._sync_host_banner()
+        self._update_tray_visuals()
         self.page_sender.flash_warning("Controle remoto e privilegios elevados revogados imediatamente.")
         self._append_log("WARN", "[PANIC SWITCH] Todas as permissoes remotas foram revogadas pelo Host.")
 
@@ -1379,31 +1697,33 @@ class DavMainWindow(QMainWindow):
         if self._is_closing:
             return
         if self.mode == "sender" or self.is_sending:
-            any_int = bool(
-                perms.get("allow_input")
-                or perms.get("allow_gamepad")
-                or perms.get("allow_clipboard")
-                or perms.get("allow_files")
-                or perms.get("allow_shell")
-            )
-            self.settings_sheet.sync_remote_permissions(perms)
-            self.page_sender.set_interactive_state(any_int, admin_elevated=bool(perms.get("admin_elevated")))
-            self._sync_overlay_controls_state()
-            self._sync_host_banner()
+            self._apply_host_perm_snapshot_to_ui(perms)
         if self.is_receiving:
-            allow_in = bool(perms.get("allow_input"))
+            allow_kb = bool(perms.get("allow_keyboard", perms.get("allow_input", False)))
+            allow_ms = bool(perms.get("allow_mouse", perms.get("allow_input", False)))
             allow_gp = bool(perms.get("allow_gamepad"))
-            was_allowed = self.video_canvas.host_allows_input
+            was_kb = self.video_canvas.host_allows_keyboard
+            was_ms = self.video_canvas.host_allows_mouse
             was_gp_allowed = self.video_canvas.host_allows_gamepad
-            self.video_canvas.host_allows_input = allow_in
+            self.video_canvas.host_allows_keyboard = allow_kb
+            self.video_canvas.host_allows_mouse = allow_ms
             self.video_canvas.host_allows_gamepad = allow_gp
             self.video_canvas.host_allows_files = bool(perms.get("allow_files"))
-            if allow_in and not was_allowed:
-                self.video_canvas.remote_control_enabled = True
-                self._append_log("SUCCESS", "[Área Remota] O Transmissor liberou o controle interativo.")
-            elif not allow_in and was_allowed:
-                self.video_canvas.remote_control_enabled = False
-                self._append_log("WARN", "[Área Remota] O Transmissor revogou o controle interativo.")
+
+            if allow_kb and not was_kb:
+                self.video_canvas.remote_keyboard_enabled = True
+                self._append_log("SUCCESS", "[Área Remota] O Transmissor liberou o teclado remoto.")
+            elif not allow_kb and was_kb:
+                self.video_canvas.remote_keyboard_enabled = False
+                self._append_log("WARN", "[Área Remota] O Transmissor desativou o teclado remoto.")
+
+            if allow_ms and not was_ms:
+                self.video_canvas.remote_mouse_enabled = True
+                self._append_log("SUCCESS", "[Área Remota] O Transmissor liberou o mouse remoto.")
+            elif not allow_ms and was_ms:
+                self.video_canvas.remote_mouse_enabled = False
+                self._append_log("WARN", "[Área Remota] O Transmissor desativou o mouse remoto.")
+
             if allow_gp and not was_gp_allowed:
                 self._client_gamepad_enabled = True
                 self.engine.set_client_gamepad_enabled(True)
@@ -2148,6 +2468,9 @@ class DavMainWindow(QMainWindow):
             self._unattended_session_active = False
             self._approved_peer_count = 0
             self._approved_peer_label = ""
+            self._clear_pending_approvals()
+            if hasattr(self, "peer_roster_widget"):
+                self.peer_roster_widget.update_roster([])
             self.settings_sheet.set_sending_state(False)
             self.page_sender.set_sending_state(False)
             self.nav_pill.set_live(False)
@@ -2744,6 +3067,12 @@ class DavMainWindow(QMainWindow):
         if hasattr(self, "_upd_init_timer"):
             self._upd_init_timer.stop()
         self._conn_hint_timer.stop()
+        self._clear_pending_approvals()
+        if getattr(self, "hotkey_manager", None) is not None:
+            try:
+                self.hotkey_manager.shutdown()
+            except Exception:
+                pass
         self._stop_passive_unattended_presence()
         if self._active_p2p_client:
             self._active_p2p_client.stop()

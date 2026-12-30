@@ -31,6 +31,7 @@ from src.dav.kernel.linux_platform import (
 from src.dav.kernel.registry import ModuleRegistry
 from src.dav.modules.remote_desktop.autostart import is_autostart_enabled
 from src.dav.modules.remote_desktop.elevation import is_process_elevated
+from src.dav.modules.remote_desktop.hotkey_config import HotkeyConfigStore
 from src.dav.modules.remote_desktop.security_gate import is_remote_shell_policy_enabled
 from src.dav.modules.remote_desktop.unattended_store import UnattendedConfigStore
 
@@ -157,6 +158,20 @@ class FunctionRegistry:
         u_perms = unatt_status.get("permissions", {})
         unatt_enabled = bool(unatt_status.get("enabled"))
         shell_env = is_remote_shell_policy_enabled()
+        hk_cfg = HotkeyConfigStore().load()
+        kb_active = bool(perms.get("allow_keyboard", perms.get("allow_input", False)))
+        ms_active = bool(perms.get("allow_mouse", perms.get("allow_input", False)))
+        u_kb = bool(u_perms.get("allow_keyboard", u_perms.get("allow_input", False)))
+        u_ms = bool(u_perms.get("allow_mouse", u_perms.get("allow_input", False)))
+        hk_backend_desc = (
+            "Windows RegisterHotKey (thread dedicada 0% CPU)"
+            if plat.get("os") == "windows"
+            else (
+                "Wayland Portal GlobalShortcuts + IPC HMAC (--ctl)"
+                if plat.get("session_type") == "wayland"
+                else "Linux X11 XGrabKey (thread dedicada 0% CPU) + IPC HMAC"
+            )
+        )
 
         functions: List[FunctionDescriptor] = [
             FunctionDescriptor(
@@ -187,14 +202,40 @@ class FunctionRegistry:
                 requirement=str(plat["secret_store"]),
             ),
             FunctionDescriptor(
-                key="remote_input",
-                title="Controle Remoto (Teclado HID / Mouse sub-15 ms)",
+                key="multipeer_session",
+                title="Sessao Multi-Peer Concorrente (ate 8 P2P / 4 Relay)",
+                category="Conectividade",
+                status="Pronto",
+                summary="Slots DAV_RLY3 unicast, pacing intercalado <= 2 ms e ActiveInputLease (800 ms)",
+                requirement="Rendezvous v3.7+ e clientes DA-V >= 5.4",
+            ),
+            FunctionDescriptor(
+                key="remote_keyboard",
+                title="Controle de Teclado Remoto (HID + Unicode)",
                 category="Interacao",
-                status="Ativo na Sessao" if perms.get("allow_input") else (
-                    "Pre-autorizado (Nao Sup.)" if (unatt_enabled and u_perms.get("allow_input")) else "Somente Visualizacao"
+                status="Ativo na Sessao" if kb_active else (
+                    "Pre-autorizado (Nao Sup.)" if (unatt_enabled and u_kb) else "Desativado"
                 ),
-                summary=f"Nivel de entrada: {plat['input_privilege']}",
+                summary=f"Atalho Host: {hk_cfg.host_toggle_keyboard or 'Desativado'} · HotkeyInputGuard ativo",
+                requirement=f"{plat['input_privilege']} (SendInput / uinput / Portal)",
+            ),
+            FunctionDescriptor(
+                key="remote_mouse",
+                title="Controle de Mouse Remoto (Absoluto / Relativo)",
+                category="Interacao",
+                status="Ativo na Sessao" if ms_active else (
+                    "Pre-autorizado (Nao Sup.)" if (unatt_enabled and u_ms) else "Desativado"
+                ),
+                summary=f"Atalho Host: {hk_cfg.host_toggle_mouse or 'Desativado'} · Nivel: {plat['input_privilege']}",
                 requirement="SendInput/Broker (Win) ou /dev/uinput / Portal (Linux)",
+            ),
+            FunctionDescriptor(
+                key="global_hotkeys",
+                title="Hotkeys Globais Singulares e IPC Local (--ctl)",
+                category="Interacao",
+                status="Habilitado" if hk_cfg.global_hotkeys_enabled else "Somente Foco Local",
+                summary=hk_backend_desc,
+                requirement="QLocalServer UserAccessOption + HMAC-SHA256",
             ),
             FunctionDescriptor(
                 key="virtual_gamepad",

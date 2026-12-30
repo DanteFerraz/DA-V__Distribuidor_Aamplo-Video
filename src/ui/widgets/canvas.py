@@ -52,8 +52,10 @@ class VideoCanvasWidget(QWidget):
         self.hud_mode = "pill"  # "full" | "pill" | "hidden" (compacto por padrao: nao cobre o video)
         self.scale_mode = "fit"  # "fit" | "stretch" | "native"
         self.is_connected = False
-        self.remote_control_enabled = False
-        self.host_allows_input = False
+        self.remote_keyboard_enabled = False
+        self.remote_mouse_enabled = False
+        self.host_allows_keyboard = False
+        self.host_allows_mouse = False
         self.host_allows_gamepad = False
         self.host_allows_files = False
         self.relative_mouse_mode = False
@@ -134,8 +136,36 @@ class VideoCanvasWidget(QWidget):
         self.update()
 
     @property
+    def host_allows_input(self) -> bool:
+        return bool(self.host_allows_keyboard or self.host_allows_mouse)
+
+    @host_allows_input.setter
+    def host_allows_input(self, value: bool) -> None:
+        v = bool(value)
+        self.host_allows_keyboard = v
+        self.host_allows_mouse = v
+
+    @property
+    def remote_control_enabled(self) -> bool:
+        return bool(self.remote_keyboard_enabled or self.remote_mouse_enabled)
+
+    @remote_control_enabled.setter
+    def remote_control_enabled(self, value: bool) -> None:
+        v = bool(value)
+        self.remote_keyboard_enabled = v
+        self.remote_mouse_enabled = v
+
+    @property
+    def is_keyboard_interactive_active(self) -> bool:
+        return bool(self.is_connected and self.remote_keyboard_enabled and self.host_allows_keyboard)
+
+    @property
+    def is_mouse_interactive_active(self) -> bool:
+        return bool(self.is_connected and self.remote_mouse_enabled and self.host_allows_mouse)
+
+    @property
     def is_interactive_active(self) -> bool:
-        return bool(self.is_connected and self.remote_control_enabled and self.host_allows_input)
+        return bool(self.is_keyboard_interactive_active or self.is_mouse_interactive_active)
 
     def video_target_rect(self) -> QRect:
         """Retorna o retangulo exato onde o video esta desenhado dentro do widget."""
@@ -236,7 +266,7 @@ class VideoCanvasWidget(QWidget):
                 )
 
     def _flush_coalesced_move(self) -> None:
-        if self._pending_move is None or not self.is_interactive_active:
+        if self._pending_move is None or not self.is_mouse_interactive_active:
             self._pending_move = None
             return
         xv, yv, b_mask, m_mask = self._pending_move
@@ -294,7 +324,7 @@ class VideoCanvasWidget(QWidget):
         return None
 
     def mouseMoveEvent(self, event):
-        if not self.is_interactive_active:
+        if not self.is_mouse_interactive_active:
             super().mouseMoveEvent(event)
             return
         pos = event.position() if hasattr(event, "position") else event.pos()
@@ -331,7 +361,7 @@ class VideoCanvasWidget(QWidget):
 
     def mousePressEvent(self, event):
         self.setFocus()
-        if not self.is_interactive_active:
+        if not self.is_mouse_interactive_active:
             super().mousePressEvent(event)
             return
         single_btn = self._extract_single_button(event.button())
@@ -357,7 +387,7 @@ class VideoCanvasWidget(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        if not self.is_interactive_active:
+        if not self.is_mouse_interactive_active:
             super().mouseReleaseEvent(event)
             return
         single_btn = self._extract_single_button(event.button())
@@ -378,15 +408,15 @@ class VideoCanvasWidget(QWidget):
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        """Quando o controle remoto esta ativo, repassa o segundo clique ao SO remoto."""
-        if self.is_interactive_active:
+        """Quando o controle remoto de mouse esta ativo, repassa o segundo clique ao SO remoto."""
+        if self.is_mouse_interactive_active:
             self.mousePressEvent(event)
             return
         self.toggle_fullscreen()
         event.accept()
 
     def wheelEvent(self, event):
-        if not self.is_interactive_active:
+        if not self.is_mouse_interactive_active:
             super().wheelEvent(event)
             return
         delta = event.angleDelta()
@@ -424,7 +454,7 @@ class VideoCanvasWidget(QWidget):
             event.accept()
             return
 
-        if self.is_interactive_active:
+        if self.is_keyboard_interactive_active:
             m_mask = self._extract_modifiers_mask(mods)
             txt = event.text() if hasattr(event, "text") else ""
             actions = self._kb_translator.translate_key_press(
@@ -460,7 +490,7 @@ class VideoCanvasWidget(QWidget):
             super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if self.is_interactive_active:
+        if self.is_keyboard_interactive_active:
             m_mask = self._extract_modifiers_mask(event.modifiers())
             actions = self._kb_translator.translate_key_release(
                 qt_key=int(event.key()),
@@ -476,7 +506,7 @@ class VideoCanvasWidget(QWidget):
 
     def inputMethodEvent(self, event):
         """Processa caracteres compostos pelo teclado do cliente (ex: '~' + Espaco -> '~', '~' + 'a' -> 'ã')."""
-        if self.is_interactive_active:
+        if self.is_keyboard_interactive_active:
             committed = event.commitString() if hasattr(event, "commitString") else ""
             if committed:
                 actions = self._kb_translator.translate_ime_commit(committed)

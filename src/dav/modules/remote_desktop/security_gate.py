@@ -24,9 +24,17 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
-from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket, WsMsgType
+from src.dav.modules.remote_desktop.protocol import EvType, InputEventPacket, KeyMod, WsMsgType
+
+KEYBOARD_EV_TYPES = frozenset({EvType.KEY_DOWN, EvType.KEY_UP, EvType.KEY_UNICODE})
+MOUSE_EV_TYPES = frozenset({EvType.MOVE_ABS, EvType.MOVE_REL, EvType.BTN_DOWN, EvType.BTN_UP, EvType.WHEEL})
+
+# Combinacoes de atalho do Host protegidas por padrao (Panic Switch: Ctrl+Alt+Shift+Esc)
+DEFAULT_PROTECTED_HOST_COMBOS: Set[Tuple[int, int]] = {
+    (int(KeyMod.CTRL | KeyMod.ALT | KeyMod.SHIFT), 0x29),
+}
 
 
 def is_remote_shell_policy_enabled() -> bool:
@@ -110,16 +118,36 @@ class SecurityAuditLog:
 @dataclass
 class WorkspacePermissions:
     allow_input: bool = False
+    allow_keyboard: Optional[bool] = None
+    allow_mouse: Optional[bool] = None
     allow_gamepad: bool = False
     allow_clipboard: bool = False
     allow_files: bool = False
     allow_shell: bool = False
     admin_elevated: bool = False
 
+    def __post_init__(self) -> None:
+        if self.allow_keyboard is None and self.allow_mouse is None:
+            k_val = bool(self.allow_input)
+            m_val = bool(self.allow_input)
+        else:
+            k_val = bool(self.allow_keyboard) if self.allow_keyboard is not None else False
+            m_val = bool(self.allow_mouse) if self.allow_mouse is not None else False
+        self.allow_keyboard = k_val
+        self.allow_mouse = m_val
+        self.allow_input = bool(k_val or m_val)
+        self.allow_gamepad = bool(self.allow_gamepad)
+        self.allow_clipboard = bool(self.allow_clipboard)
+        self.allow_files = bool(self.allow_files)
+        self.allow_shell = bool(self.allow_shell)
+        self.admin_elevated = bool(self.admin_elevated)
+
     @property
     def is_interactive(self) -> bool:
         return bool(
             self.allow_input
+            or self.allow_keyboard
+            or self.allow_mouse
             or self.allow_gamepad
             or self.allow_clipboard
             or self.allow_files
@@ -127,8 +155,12 @@ class WorkspacePermissions:
         )
 
     def to_dict(self) -> Dict[str, bool]:
+        k_val = bool(self.allow_keyboard)
+        m_val = bool(self.allow_mouse)
         return {
-            "allow_input": bool(self.allow_input),
+            "allow_input": bool(k_val or m_val),
+            "allow_keyboard": k_val,
+            "allow_mouse": m_val,
             "allow_gamepad": bool(self.allow_gamepad),
             "allow_clipboard": bool(self.allow_clipboard),
             "allow_files": bool(self.allow_files),
@@ -138,14 +170,45 @@ class WorkspacePermissions:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "WorkspacePermissions":
+        has_k = "allow_keyboard" in data and data.get("allow_keyboard") is not None
+        has_m = "allow_mouse" in data and data.get("allow_mouse") is not None
+        if has_k or has_m:
+            k_val: Optional[bool] = bool(data.get("allow_keyboard", False))
+            m_val: Optional[bool] = bool(data.get("allow_mouse", False))
+            in_val = bool(k_val or m_val)
+        else:
+            in_val = bool(data.get("allow_input", False))
+            k_val = in_val
+            m_val = in_val
         return cls(
-            allow_input=bool(data.get("allow_input", False)),
+            allow_input=in_val,
+            allow_keyboard=k_val,
+            allow_mouse=m_val,
             allow_gamepad=bool(data.get("allow_gamepad", False)),
             allow_clipboard=bool(data.get("allow_clipboard", False)),
             allow_files=bool(data.get("allow_files", False)),
             allow_shell=bool(data.get("allow_shell", False)),
             admin_elevated=bool(data.get("admin_elevated", False)),
         )
+
+
+def default_session_permissions(*, legacy_peer: bool = False) -> WorkspacePermissions:
+    """
+    Politica padrao DA-V v5.4+: somente teclado e mouse ativos inicialmente para clientes >= 5.4.
+    Clientes legados (`legacy_peer=True`, v5.3.x) permanecem fail-closed (somente visualizacao).
+    Arquivos, clipboard, gamepads, shell remoto e elevacao Admin iniciam sempre desativados.
+    """
+    allow_kbm = not bool(legacy_peer)
+    return WorkspacePermissions(
+        allow_input=allow_kbm,
+        allow_keyboard=allow_kbm,
+        allow_mouse=allow_kbm,
+        allow_gamepad=False,
+        allow_clipboard=False,
+        allow_files=False,
+        allow_shell=False,
+        admin_elevated=False,
+    )
 
 
 class SecurityGate:
@@ -180,9 +243,23 @@ class SecurityGate:
         self._recent_transitions: Deque[Tuple[int, int, int, int]] = collections.deque(maxlen=128)
         self._recent_set = set()
         self._on_revoke = on_revoke
+        self._protected_host_combos: Set[Tuple[int, int]] = set(DEFAULT_PROTECTED_HOST_COMBOS)
         self.blocked_packets: int = 0
         self.accepted_packets: int = 0
         self.revoke_count: int = 0
+
+    def set_protected_host_combos(self, combos: Iterable[Tuple[int, int]]) -> None:
+        """Registra combinacoes `(modifiers_mask, hid_code)` do Host bloqueadas para injecao remota."""
+        cleaned = set(DEFAULT_PROTECTED_HOST_COMBOS)
+        for mods, hid in combos:
+            if int(hid) > 0:
+                cleaned.add((int(mods) & 0x0F, int(hid)))
+        with self._lock:
+            self._protected_host_combos = cleaned
+
+    def is_protected_host_combo(self, modifiers_mask: int, hid_code: int) -> bool:
+        with self._lock:
+            return ((int(modifiers_mask) & 0x0F), int(hid_code)) in self._protected_host_combos
 
     @property
     def shell_policy_enabled(self) -> bool:
@@ -205,8 +282,21 @@ class SecurityGate:
 
     def update_permissions(self, **kwargs: Any) -> WorkspacePermissions:
         with self._lock:
+            has_k = "allow_keyboard" in kwargs and kwargs["allow_keyboard"] is not None
+            has_m = "allow_mouse" in kwargs and kwargs["allow_mouse"] is not None
+            has_in = "allow_input" in kwargs and kwargs["allow_input"] is not None
+
+            if has_k:
+                self._perms.allow_keyboard = bool(kwargs["allow_keyboard"])
+            if has_m:
+                self._perms.allow_mouse = bool(kwargs["allow_mouse"])
+            if has_in and not (has_k or has_m):
+                v = bool(kwargs["allow_input"])
+                self._perms.allow_keyboard = v
+                self._perms.allow_mouse = v
+            self._perms.allow_input = bool(self._perms.allow_keyboard or self._perms.allow_mouse)
+
             for key in (
-                "allow_input",
                 "allow_gamepad",
                 "allow_clipboard",
                 "allow_files",
@@ -224,6 +314,8 @@ class SecurityGate:
         """Revoga imediatamente todas as permissoes interativas e desativa privilegio elevado."""
         with self._lock:
             self._perms.allow_input = False
+            self._perms.allow_keyboard = False
+            self._perms.allow_mouse = False
             self._perms.allow_gamepad = False
             self._perms.allow_clipboard = False
             self._perms.allow_files = False
@@ -241,15 +333,42 @@ class SecurityGate:
 
     def allow_input_packet(self, pkt: InputEventPacket) -> bool:
         with self._lock:
-            if pkt.ev_type == EvType.GAMEPAD_STATE:
+            ev = pkt.ev_type
+            if ev == EvType.GAMEPAD_STATE:
                 if not self._perms.allow_gamepad:
+                    self.blocked_packets += 1
+                    return False
+            elif ev in (EvType.RELEASE_ALL, EvType.RELEASE_KEYBOARD, EvType.RELEASE_MOUSE):
+                # Sempre permitido para higienizacao de teclas/botoes apos desativacao seletiva
+                pass
+            elif ev in KEYBOARD_EV_TYPES:
+                if not self._perms.allow_keyboard:
+                    self.blocked_packets += 1
+                    return False
+                if time.monotonic() < self._host_override_until:
+                    self.blocked_packets += 1
+                    return False
+                if ev == EvType.KEY_DOWN and (
+                    (int(pkt.modifiers_mask) & 0x0F, int(pkt.key_or_wheel)) in self._protected_host_combos
+                ):
+                    self.blocked_packets += 1
+                    return False
+            elif ev in MOUSE_EV_TYPES:
+                if not self._perms.allow_mouse:
+                    self.blocked_packets += 1
+                    return False
+                if time.monotonic() < self._host_override_until:
+                    self.blocked_packets += 1
+                    return False
+            elif ev == EvType.HEARTBEAT:
+                if not (self._perms.allow_keyboard or self._perms.allow_mouse):
                     self.blocked_packets += 1
                     return False
             else:
                 if not self._perms.allow_input:
                     self.blocked_packets += 1
                     return False
-                if pkt.ev_type != EvType.RELEASE_ALL and time.monotonic() < self._host_override_until:
+                if time.monotonic() < self._host_override_until:
                     self.blocked_packets += 1
                     return False
 

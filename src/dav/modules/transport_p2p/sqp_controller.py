@@ -450,3 +450,124 @@ class MicroPacer:
 
         self.flush_high_priority()
         return sent_bytes
+
+
+class MultiPeerInterleavedPacer:
+    """
+    Despachante multi-peer que intercala datagramas de ate 8 clientes em round-robin dentro
+    de um unico orcamento temporal global (`<= 2.0 ms`), evitando serializacao `N x pacing`
+    e explosoes de fila na placa de rede.
+    """
+
+    @staticmethod
+    def send_interleaved(
+        peer_batches: List[Tuple[MicroPacer, List[bytes]]],
+        *,
+        max_span_sec: float = 0.002,
+        cut_through: bool = True,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> Tuple[int, int, List[int]]:
+        """
+        Recebe lista de `(pacer, datagrams)` por peer e retorna `(total_pkts, total_bytes, per_peer_bytes)`.
+        """
+        n_peers = len(peer_batches)
+        if n_peers == 0:
+            return 0, 0, []
+
+        per_peer_bytes = [0] * n_peers
+        max_len = 0
+        total_pkts = 0
+        for pacer, dgrams in peer_batches:
+            pacer.flush_high_priority()
+            ln = len(dgrams)
+            if ln > max_len:
+                max_len = ln
+            total_pkts += ln
+
+        if max_len == 0:
+            return 0, 0, per_peer_bytes
+
+        # Em enlace limpo ou poucos pacotes, despacha intercalado cut-through sem espera ativa
+        use_cut = bool(cut_through or max_span_sec <= 0.0 or total_pkts <= 8)
+        stride = 2
+        rounds = max(1, (max_len + stride - 1) // stride)
+        gap_sec = (min(float(max_span_sec), 0.002) / float(rounds)) if (not use_cut and rounds > 1) else 0.0
+
+        total_bytes = 0
+        sent_pkts = 0
+        t_next = time.perf_counter()
+
+        for offset in range(0, max_len, stride):
+            if stop_check and stop_check():
+                break
+            for peer_idx, (pacer, dgrams) in enumerate(peer_batches):
+                if offset >= len(dgrams):
+                    continue
+                if offset > 0 and (offset % 6 == 0):
+                    pacer.flush_high_priority()
+                end = min(len(dgrams), offset + stride)
+                for pkt in dgrams[offset:end]:
+                    pacer._send_fn(pkt)
+                    plen = len(pkt)
+                    per_peer_bytes[peer_idx] += plen
+                    total_bytes += plen
+                    sent_pkts += 1
+            if not use_cut and gap_sec >= 0.00012 and (offset + stride) < max_len:
+                t_next += gap_sec
+                while time.perf_counter() < t_next:
+                    if stop_check and stop_check():
+                        break
+                    for pacer, _ in peer_batches:
+                        pacer.flush_high_priority()
+
+        for pacer, _ in peer_batches:
+            pacer.flush_high_priority()
+        return sent_pkts, total_bytes, per_peer_bytes
+
+
+class MultiPeerBitrateCoordinator:
+    """
+    Coordena o bitrate alvo do codificador H.264 considerando todos os pares ativos:
+    - Respeita o menor `estimated_bps` reportado pelos peers ativos (SQP);
+    - Divide o teto de upload WAN apenas pelos peers nao-LAN (preservando taxa plena em LAN);
+    - Limita trafego agregado em Relay para proteger a VPS de 1 GB RAM.
+    """
+
+    def __init__(
+        self,
+        wan_uplink_cap_kbps: int = 45000,
+        relay_cap_kbps: int = 24000,
+        min_kbps: int = 1500,
+    ):
+        self.wan_uplink_cap_kbps = max(2000, int(wan_uplink_cap_kbps))
+        self.relay_cap_kbps = max(2000, int(relay_cap_kbps))
+        self.min_kbps = max(500, int(min_kbps))
+
+    def compute_target_kbps(
+        self,
+        peer_states: List[Dict[str, object]],
+        configured_kbps: int,
+    ) -> int:
+        cap_cfg = max(self.min_kbps, int(configured_kbps))
+        if not peer_states:
+            return cap_cfg
+
+        sqp_vals: List[float] = []
+        non_lan_count = 0
+        relay_count = 0
+        for st in peer_states:
+            est_bps = float(st.get("estimated_bps", cap_cfg * 1000.0) or (cap_cfg * 1000.0))
+            sqp_vals.append(est_bps / 1000.0)
+            if not bool(st.get("is_lan", False)):
+                non_lan_count += 1
+            if bool(st.get("is_relay", False)):
+                relay_count += 1
+
+        target = min(sqp_vals) if sqp_vals else float(cap_cfg)
+        if non_lan_count >= 2:
+            target = min(target, float(self.wan_uplink_cap_kbps) / float(non_lan_count))
+        if relay_count >= 1:
+            relay_share = float(self.relay_cap_kbps) / float(max(1, relay_count))
+            target = min(target, relay_share)
+
+        return int(max(self.min_kbps, min(cap_cfg, round(target))))

@@ -50,7 +50,11 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-from src.dav.modules.remote_desktop.security_gate import SecurityAuditLog, WorkspacePermissions
+from src.dav.modules.remote_desktop.security_gate import (
+    SecurityAuditLog,
+    WorkspacePermissions,
+    default_session_permissions,
+)
 
 MIN_UNATTENDED_PASSWORD_LEN = 8
 _SCRYPT_N = 2**14
@@ -109,17 +113,15 @@ def sanitize_unattended_permissions(perms: Optional[Any] = None) -> WorkspacePer
     if isinstance(perms, WorkspacePermissions):
         src: Dict[str, Any] = perms.to_dict()
     elif isinstance(perms, dict):
-        src = perms
+        src = dict(perms)
     else:
         src = {}
-    return WorkspacePermissions(
-        allow_input=bool(src.get("allow_input", False)),
-        allow_gamepad=bool(src.get("allow_gamepad", False)),
-        allow_clipboard=bool(src.get("allow_clipboard", False)),
-        allow_files=bool(src.get("allow_files", False)),
-        allow_shell=False,
-        admin_elevated=False,
-    )
+    src["allow_shell"] = False
+    src["admin_elevated"] = False
+    parsed = WorkspacePermissions.from_dict(src)
+    parsed.allow_shell = False
+    parsed.admin_elevated = False
+    return parsed
 
 
 class _DataBlob(ctypes.Structure):
@@ -425,7 +427,7 @@ class UnattendedConfigStore:
             raw.setdefault("enabled", False)
             raw.setdefault("background_tray", False)
             raw.setdefault("autostart_tray", False)
-            raw.setdefault("permissions", sanitize_unattended_permissions().to_dict())
+            raw.setdefault("permissions", sanitize_unattended_permissions(default_session_permissions()).to_dict())
             dirty = True
         if not raw.get("host_pubkey_hex") or not raw.get("sealed_ed25519"):
             self._ensure_ed25519_identity_in_raw(raw, host_id, force_new=False)

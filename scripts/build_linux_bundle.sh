@@ -100,9 +100,13 @@ QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" pyinstaller --noconfirm --clean 
     --hidden-import src.dav.modules.remote_desktop.unattended_store \
     --hidden-import src.dav.modules.remote_desktop.autostart \
     --hidden-import src.dav.modules.remote_desktop.function_registry \
+    --hidden-import src.dav.modules.remote_desktop.hotkey_config \
+    --hidden-import src.dav.modules.stream_engine.multipeer_state \
     --hidden-import src.ui.glass.security_ui \
+    --hidden-import src.ui.hotkey_manager \
     --hidden-import src.dav.modules.universal_input.manifest \
     --hidden-import PySide6.QtMultimedia \
+    --hidden-import PySide6.QtNetwork \
     --hidden-import src.dav.kernel.linux_platform \
     --hidden-import cryptography \
     --exclude-module PyQt5 \

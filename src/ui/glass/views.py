@@ -299,14 +299,15 @@ class SenderHomePage(CardPage):
         lay.addWidget(GlassSpacer(14))
 
         self.switch_interactive = GlassToggleSwitch(
-            "Transmissão Interativa (Área de Trabalho)",
+            "Controle Remoto (Teclado e Mouse)",
             design_w=T.CONTROL_W,
             design_h=62.0,
             design_font=24,
-            checked=False,
+            checked=True,
         )
         self.switch_interactive.setToolTip(
-            "Quando ativado, permite que o convidado controle mouse/teclado e sincronize área de trabalho"
+            "Ativo por padrao na v5.4+: libera somente teclado e mouse remotos apos aprovacao "
+            "(arquivos, clipboard, gamepads e Admin permanecem bloqueados ate liberacao manual)"
         )
         self.switch_interactive.toggled.connect(self._on_interactive_switch_changed)
         lay.addWidget(self.switch_interactive, alignment=Qt.AlignmentFlag.AlignHCenter)

@@ -16,6 +16,14 @@ from __future__ import annotations
 from typing import List, Optional
 
 from src.dav.modules.capture.service import enumerate_system_monitors
+from src.dav.modules.remote_desktop.hotkey_config import (
+    DEFAULT_HOST_TOGGLE_KEYBOARD,
+    DEFAULT_HOST_TOGGLE_MOUSE,
+    DEFAULT_VIEWER_TOGGLE_KEYBOARD,
+    DEFAULT_VIEWER_TOGGLE_MOUSE,
+    HotkeyConfig,
+    validate_hotkey_candidate,
+)
 from src.dav.modules.remote_desktop.security_gate import is_remote_shell_policy_enabled
 from src.ui.qt_compat import (
     QCheckBox,
@@ -24,6 +32,8 @@ from src.ui.qt_compat import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QKeySequence,
+    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -171,6 +181,9 @@ class SettingsSheet(BaseOverlaySheet):
     copy_host_id_requested = Signal()
     tray_mode_toggled = Signal(bool)
     autostart_toggled = Signal(bool)
+    hotkeys_saved = Signal(dict)
+    hotkeys_reset_requested = Signal()
+    copy_wayland_hotkey_snippet_requested = Signal()
 
     def __init__(
         self,
@@ -385,10 +398,22 @@ class SettingsSheet(BaseOverlaySheet):
         perm_lay = QVBoxLayout(perm_group)
         perm_lay.setSpacing(8)
 
-        self.chk_allow_input = QCheckBox("Permitir Controle de Mouse e Teclado Remoto (Tradução Universal)")
-        self.chk_allow_input.setChecked(False)
-        self.chk_allow_input.toggled.connect(self._emit_remote_perms)
-        perm_lay.addWidget(self.chk_allow_input)
+        self.chk_allow_keyboard = QCheckBox(
+            "Permitir Teclado Remoto (Traducao Universal — Ativo por padrao na v5.4+)"
+        )
+        self.chk_allow_keyboard.setChecked(True)
+        self.chk_allow_keyboard.toggled.connect(self._emit_remote_perms)
+        perm_lay.addWidget(self.chk_allow_keyboard)
+
+        self.chk_allow_mouse = QCheckBox(
+            "Permitir Mouse Remoto (Absoluto e Relativo FPS — Ativo por padrao na v5.4+)"
+        )
+        self.chk_allow_mouse.setChecked(True)
+        self.chk_allow_mouse.toggled.connect(self._emit_remote_perms)
+        perm_lay.addWidget(self.chk_allow_mouse)
+
+        # Alias de retrocompatibilidade para callers antigos
+        self.chk_allow_input = self.chk_allow_keyboard
 
         self.chk_allow_gamepad = QCheckBox(
             "Permitir Controles / Gamepads Remotos (DualShock 4, DualSense, Xbox e Genéricos)"
@@ -550,6 +575,77 @@ class SettingsSheet(BaseOverlaySheet):
 
         lay.addWidget(unattended_group)
 
+        hk_group = QGroupBox("Atalhos de Controle Remoto (Teclado e Mouse Singulares)")
+        hk_lay = QVBoxLayout(hk_group)
+        hk_lay.setSpacing(8)
+
+        self.chk_global_hotkeys = QCheckBox(
+            "Ativar atalhos globais do Host em segundo plano (Win32 / Linux X11 · 0% CPU)"
+        )
+        self.chk_global_hotkeys.setChecked(True)
+        hk_lay.addWidget(self.chk_global_hotkeys)
+
+        hk_grid = QGridLayout()
+        hk_grid.setSpacing(8)
+        hk_grid.setColumnStretch(1, 1)
+
+        def _make_seq_edit(default_seq: str) -> QKeySequenceEdit:
+            ed = QKeySequenceEdit(QKeySequence(default_seq))
+            if hasattr(ed, "setMaximumSequenceLength"):
+                try:
+                    ed.setMaximumSequenceLength(1)
+                except Exception:
+                    pass
+            return _compact_field(ed)  # type: ignore[return-value]
+
+        self.edit_hk_host_kb = _make_seq_edit(DEFAULT_HOST_TOGGLE_KEYBOARD)
+        self.edit_hk_host_ms = _make_seq_edit(DEFAULT_HOST_TOGGLE_MOUSE)
+        self.edit_hk_viewer_kb = _make_seq_edit(DEFAULT_VIEWER_TOGGLE_KEYBOARD)
+        self.edit_hk_viewer_ms = _make_seq_edit(DEFAULT_VIEWER_TOGGLE_MOUSE)
+
+        hk_rows = [
+            ("Host — Alternar Teclado Remoto:", self.edit_hk_host_kb),
+            ("Host — Alternar Mouse Remoto:", self.edit_hk_host_ms),
+            ("Espectador — Alternar Teclado Local:", self.edit_hk_viewer_kb),
+            ("Espectador — Alternar Mouse Local:", self.edit_hk_viewer_ms),
+        ]
+        for row_idx, (lbl_text, editor) in enumerate(hk_rows):
+            hk_grid.addWidget(QLabel(lbl_text), row_idx, 0)
+            hk_grid.addWidget(editor, row_idx, 1)
+            btn_clr = QPushButton("Limpar")
+            btn_clr.setMinimumWidth(0)
+            btn_clr.clicked.connect(lambda _c=False, ed=editor: ed.clear())
+            hk_grid.addWidget(btn_clr, row_idx, 2)
+        hk_lay.addLayout(hk_grid)
+
+        hk_btns = QHBoxLayout()
+        hk_btns.setSpacing(8)
+        self.btn_save_hotkeys = QPushButton("Salvar Atalhos")
+        self.btn_save_hotkeys.setMinimumWidth(0)
+        self.btn_save_hotkeys.clicked.connect(self._on_save_hotkeys_clicked)
+        hk_btns.addWidget(self.btn_save_hotkeys, stretch=1)
+
+        self.btn_reset_hotkeys = QPushButton("Restaurar Padrao")
+        self.btn_reset_hotkeys.setMinimumWidth(0)
+        self.btn_reset_hotkeys.clicked.connect(self.hotkeys_reset_requested.emit)
+        hk_btns.addWidget(self.btn_reset_hotkeys, stretch=1)
+
+        self.btn_copy_wayland_hk = QPushButton("Copiar Snippet Wayland/Niri")
+        self.btn_copy_wayland_hk.setMinimumWidth(0)
+        self.btn_copy_wayland_hk.setToolTip(
+            "Copia atalhos prontos para Niri / Hyprland usando o comando autenticado 'dav --ctl'"
+        )
+        self.btn_copy_wayland_hk.clicked.connect(self.copy_wayland_hotkey_snippet_requested.emit)
+        hk_btns.addWidget(self.btn_copy_wayland_hk, stretch=1)
+        hk_lay.addLayout(hk_btns)
+
+        self.lbl_hotkey_status = QLabel("Atalhos locais Qt ativos.")
+        self.lbl_hotkey_status.setWordWrap(True)
+        self.lbl_hotkey_status.setStyleSheet(f"font-size: 11px; color: {T.SHEET_TEXT_DIM};")
+        hk_lay.addWidget(self.lbl_hotkey_status)
+
+        lay.addWidget(hk_group)
+
         tools_group = QGroupBox("Rede, Diagnóstico e Atualizações")
         tools_grid = QGridLayout(tools_group)
         tools_grid.setSpacing(10)
@@ -630,8 +726,12 @@ class SettingsSheet(BaseOverlaySheet):
         self.txt_send_pin.setText(pin)
 
     def _emit_remote_perms(self, _checked: bool = False) -> None:
+        kb = self.chk_allow_keyboard.isChecked()
+        ms = self.chk_allow_mouse.isChecked()
         self.remote_perms_changed.emit({
-            "allow_input": self.chk_allow_input.isChecked(),
+            "allow_input": bool(kb or ms),
+            "allow_keyboard": kb,
+            "allow_mouse": ms,
             "allow_gamepad": self.chk_allow_gamepad.isChecked(),
             "allow_clipboard": self.chk_allow_clipboard.isChecked(),
             "allow_files": self.chk_allow_clip_files.isChecked(),
@@ -639,8 +739,11 @@ class SettingsSheet(BaseOverlaySheet):
         })
 
     def sync_remote_permissions(self, perms: dict) -> None:
+        allow_kb = bool(perms.get("allow_keyboard", perms.get("allow_input", False)))
+        allow_ms = bool(perms.get("allow_mouse", perms.get("allow_input", False)))
         for chk, val in (
-            (self.chk_allow_input, bool(perms.get("allow_input", False))),
+            (self.chk_allow_keyboard, allow_kb),
+            (self.chk_allow_mouse, allow_ms),
             (self.chk_allow_gamepad, bool(perms.get("allow_gamepad", False))),
             (self.chk_allow_clip_files, bool(perms.get("allow_files", False))),
             (self.chk_allow_clipboard, bool(perms.get("allow_clipboard", False))),
@@ -656,6 +759,47 @@ class SettingsSheet(BaseOverlaySheet):
         else:
             self.btn_sheet_admin.setText("Autorizar Privilégio Admin (UAC / Polkit)")
             self.btn_sheet_admin.setEnabled(True)
+
+    def load_hotkey_config(self, cfg: HotkeyConfig, status_text: str = "") -> None:
+        self.chk_global_hotkeys.blockSignals(True)
+        self.chk_global_hotkeys.setChecked(bool(cfg.global_hotkeys_enabled))
+        self.chk_global_hotkeys.blockSignals(False)
+        self.edit_hk_host_kb.setKeySequence(QKeySequence(cfg.host_toggle_keyboard or ""))
+        self.edit_hk_host_ms.setKeySequence(QKeySequence(cfg.host_toggle_mouse or ""))
+        self.edit_hk_viewer_kb.setKeySequence(QKeySequence(cfg.viewer_toggle_keyboard or ""))
+        self.edit_hk_viewer_ms.setKeySequence(QKeySequence(cfg.viewer_toggle_mouse or ""))
+        if status_text:
+            self.set_hotkey_status(status_text, error=False)
+
+    def set_hotkey_status(self, text: str, error: bool = False) -> None:
+        self.lbl_hotkey_status.setText(text)
+        self.lbl_hotkey_status.setStyleSheet(
+            "font-size: 11px; font-weight: 600; color: #fca5a5;"
+            if error
+            else f"font-size: 11px; color: {T.SHEET_TEXT_DIM};"
+        )
+
+    def _on_save_hotkeys_clicked(self) -> None:
+        raw_map = {
+            "host_toggle_keyboard": self.edit_hk_host_kb.keySequence().toString(),
+            "host_toggle_mouse": self.edit_hk_host_ms.keySequence().toString(),
+            "viewer_toggle_keyboard": self.edit_hk_viewer_kb.keySequence().toString(),
+            "viewer_toggle_mouse": self.edit_hk_viewer_ms.keySequence().toString(),
+        }
+        cleaned: dict = {"global_hotkeys_enabled": self.chk_global_hotkeys.isChecked()}
+        for k, raw in raw_map.items():
+            ok, canon, err = validate_hotkey_candidate(raw)
+            if not ok:
+                self.set_hotkey_status(f"Atalho invalido ({k}): {err}", error=True)
+                return
+            cleaned[k] = canon
+        if cleaned["host_toggle_keyboard"] and cleaned["host_toggle_keyboard"] == cleaned["host_toggle_mouse"]:
+            self.set_hotkey_status("Os atalhos de Teclado e Mouse do Host nao podem ser iguais.", error=True)
+            return
+        if cleaned["viewer_toggle_keyboard"] and cleaned["viewer_toggle_keyboard"] == cleaned["viewer_toggle_mouse"]:
+            self.set_hotkey_status("Os atalhos de Teclado e Mouse do Espectador nao podem ser iguais.", error=True)
+            return
+        self.hotkeys_saved.emit(cleaned)
 
     def update_unattended_status(self, status: dict, readiness: dict | None = None) -> None:
         host_id = str((status or {}).get("host_id") or "----")
@@ -870,6 +1014,106 @@ class GamepadTesterWidget(QGroupBox):
             self.lbl_rumble_ack.setStyleSheet("color: #fcd34d; font-weight: 600;")
 
 
+class PeerRosterWidget(QGroupBox):
+    """Lista ativa de hosts remotos conectados na sessao multi-peer (permissoes por peer e desconexao)."""
+
+    peer_perms_changed = Signal(str, dict)
+    peer_disconnect_requested = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__("Usuarios Remotos Conectados (Sessao Multi-Peer)", parent)
+        self._roster: list = []
+        self._rows_lay = QVBoxLayout(self)
+        self._rows_lay.setSpacing(6)
+
+        self.lbl_header = QLabel(
+            "Nenhum usuario remoto conectado no momento (ate 8 P2P/LAN ou 4 via Relay)."
+        )
+        self.lbl_header.setWordWrap(True)
+        self.lbl_header.setStyleSheet(f"color: {T.SHEET_TEXT_DIM}; font-weight: 600;")
+        self._rows_lay.addWidget(self.lbl_header)
+
+        self._list_container = QWidget(self)
+        self._list_lay = QVBoxLayout(self._list_container)
+        self._list_lay.setContentsMargins(0, 0, 0, 0)
+        self._list_lay.setSpacing(6)
+        self._rows_lay.addWidget(self._list_container)
+
+    def update_roster(self, roster: list) -> None:
+        self._roster = list(roster or [])
+        while self._list_lay.count() > 0:
+            item = self._list_lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.deleteLater()
+
+        if not self._roster:
+            self.lbl_header.setText(
+                "Nenhum usuario remoto conectado no momento (ate 8 P2P/LAN ou 4 via Relay)."
+            )
+            self.lbl_header.setStyleSheet(f"color: {T.SHEET_TEXT_DIM}; font-weight: 600;")
+            return
+
+        self.lbl_header.setText(
+            f"{len(self._roster)} usuario(s) remoto(s) autenticado(s) na sessao ativa:"
+        )
+        self.lbl_header.setStyleSheet("color: #86efac; font-weight: 700;")
+
+        for entry in self._roster:
+            pid = str(entry.get("peer_id") or "")
+            name = str(entry.get("node_name") or pid or "Convidado")
+            ip = str(entry.get("ip") or "")
+            rk = str(entry.get("route_kind") or "direct").upper()
+            sas = str(entry.get("sas_code") or "---")
+            driver_tag = " [DRIVER KBM]" if entry.get("is_kbm_driver") else ""
+            legacy_tag = " [v5.3]" if entry.get("legacy_peer") else ""
+            perms = dict(entry.get("perms") or {})
+
+            row_w = QWidget(self._list_container)
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(6, 4, 6, 4)
+            row_l.setSpacing(8)
+
+            lbl = QLabel(f"{name}{legacy_tag}{driver_tag} · {ip} ({rk} · SAS {sas})")
+            lbl.setStyleSheet("color: #f8fafc; font-weight: 600;")
+            row_l.addWidget(lbl, stretch=1)
+
+            chk_kb = QCheckBox("Teclado")
+            chk_kb.setChecked(bool(perms.get("allow_keyboard", perms.get("allow_input", False))))
+            chk_ms = QCheckBox("Mouse")
+            chk_ms.setChecked(bool(perms.get("allow_mouse", perms.get("allow_input", False))))
+            chk_gp = QCheckBox("Gamepad")
+            chk_gp.setChecked(bool(perms.get("allow_gamepad", False)))
+
+            def _make_cb(target_pid: str, c_kb: QCheckBox, c_ms: QCheckBox, c_gp: QCheckBox):
+                def _on_toggled(_v: bool = False):
+                    kb_on = c_kb.isChecked()
+                    ms_on = c_ms.isChecked()
+                    self.peer_perms_changed.emit(target_pid, {
+                        "allow_input": bool(kb_on or ms_on),
+                        "allow_keyboard": kb_on,
+                        "allow_mouse": ms_on,
+                        "allow_gamepad": c_gp.isChecked(),
+                    })
+                return _on_toggled
+
+            cb_fn = _make_cb(pid, chk_kb, chk_ms, chk_gp)
+            chk_kb.toggled.connect(cb_fn)
+            chk_ms.toggled.connect(cb_fn)
+            chk_gp.toggled.connect(cb_fn)
+
+            row_l.addWidget(chk_kb)
+            row_l.addWidget(chk_ms)
+            row_l.addWidget(chk_gp)
+
+            btn_kick = QPushButton("Desconectar")
+            btn_kick.setObjectName("stopBtn")
+            btn_kick.clicked.connect(lambda _c=False, target_pid=pid: self.peer_disconnect_requested.emit(target_pid))
+            row_l.addWidget(btn_kick)
+
+            self._list_lay.addWidget(row_w)
+
+
 class RemoteWorkspaceView(QWidget):
     """Painel de Area de Trabalho Remota (Envio P2P de Arquivos e Terminal Persistente)."""
 
@@ -905,6 +1149,9 @@ class RemoteWorkspaceView(QWidget):
         self.lbl_file_status.setStyleSheet(f"color: {T.SHEET_TEXT_DIM};")
         st_lay.addWidget(self.lbl_file_status)
         lay.addWidget(status_group)
+
+        self.peer_roster_widget = PeerRosterWidget(self)
+        lay.addWidget(self.peer_roster_widget)
 
         self.gamepad_tester = GamepadTesterWidget(self)
         lay.addWidget(self.gamepad_tester)
@@ -951,8 +1198,14 @@ class RemoteWorkspaceView(QWidget):
 
     def update_peer_permissions(self, perms: dict) -> None:
         parts = []
-        if perms.get("allow_input"):
-            parts.append("Mouse/Teclado")
+        allow_kb = bool(perms.get("allow_keyboard", perms.get("allow_input", False)))
+        allow_ms = bool(perms.get("allow_mouse", perms.get("allow_input", False)))
+        if allow_kb and allow_ms:
+            parts.append("Teclado + Mouse")
+        elif allow_kb:
+            parts.append("Teclado")
+        elif allow_ms:
+            parts.append("Mouse")
         if perms.get("allow_gamepad"):
             parts.append("Controles")
         if perms.get("allow_files") or perms.get("allow_clipboard"):

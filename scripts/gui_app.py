@@ -78,6 +78,17 @@ def main():
         filtered = [a for a in sys.argv[1:] if a != "--apply-linux-setup"]
         sys.exit(_linux_setup_cli(["--apply-host-setup", *filtered]))
 
+    if "--ctl" in sys.argv:
+        idx = sys.argv.index("--ctl")
+        ctl_cmd = sys.argv[idx + 1] if (idx + 1) < len(sys.argv) else ""
+        from src.ui.hotkey_manager import send_ctl_command
+
+        ok, resp = send_ctl_command(ctl_cmd)
+        import json as _json
+
+        print(_json.dumps(resp, ensure_ascii=False))
+        sys.exit(0 if ok else 1)
+
     _configure_os_realtime_priority()
 
     # Inicialização do Kernel MonoTech v4.0 e Descoberta de Módulos

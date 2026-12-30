@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Deque, List, Optional, Tuple
 
-from src.dav.modules.transport_p2p.blind_relay import normalize_pin
+from src.dav.modules.transport_p2p.blind_relay import normalize_pin, pack_ws_slot_frame
 from src.dav.modules.transport_p2p.dualstack import (
     format_url_host,
     is_ipv6_address,
@@ -147,6 +147,8 @@ class HttpTunnelRelayClient:
         proto_version: str = "5.4.0",
         ssl_context: Optional[ssl.SSLContext] = None,
         canonical_host: str = "",
+        slot_id: int = 0,
+        multiplex_slots: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
         self.clean_pin = normalize_pin(pin)
@@ -156,6 +158,8 @@ class HttpTunnelRelayClient:
         self.proto_version = str(proto_version or "5.4.0").strip()
         self._ssl_context = ssl_context
         self._canonical_host = str(canonical_host or "").strip()
+        self.slot_id = max(0, int(slot_id or 0))
+        self.multiplex_slots = bool(multiplex_slots)
         self._on_packet_rx = on_packet_rx
         self._on_connected = on_connected
 
@@ -237,14 +241,15 @@ class HttpTunnelRelayClient:
             except Exception:
                 pass
 
-    def send_datagram(self, pkt: bytes) -> bool:
+    def send_datagram(self, pkt: bytes, target_slot_id: int = 0) -> bool:
         if not self._running or not pkt or len(pkt) > 65500:
             return False
+        wire = pack_ws_slot_frame(target_slot_id, pkt) if (self.role == "S" and target_slot_id > 0) else pkt
         with self._tx_cond:
             if len(self._tx_queue) >= RELAY_TX_QUEUE_MAX:
                 self._tx_queue.popleft()
                 self.tx_drops += 1
-            self._tx_queue.append(pkt)
+            self._tx_queue.append(wire)
             self._tx_cond.notify()
         return True
 
@@ -316,6 +321,10 @@ class HttpTunnelRelayClient:
             ]
             if self.relay_token:
                 req_lines.append(f"X-DAV-Relay-Token: {self.relay_token}")
+            if self.slot_id > 0:
+                req_lines.append(f"X-DAV-Relay-Slot: {self.slot_id}")
+            if self.multiplex_slots and self.role == "S":
+                req_lines.append("X-DAV-Relay-Multiplex: 1")
             req_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
             sock.sendall(req_bytes)
 
@@ -456,6 +465,10 @@ class HttpTunnelRelayClient:
         }
         if self.relay_token:
             headers["X-DAV-Relay-Token"] = self.relay_token
+        if self.slot_id > 0:
+            headers["X-DAV-Relay-Slot"] = str(self.slot_id)
+        if self.multiplex_slots and self.role == "S":
+            headers["X-DAV-Relay-Multiplex"] = "1"
         if host_hdr:
             headers["Host"] = host_hdr
 
@@ -622,6 +635,10 @@ class HttpTunnelRelayClient:
             }
             if self.relay_token:
                 headers["X-DAV-Relay-Token"] = self.relay_token
+            if self.slot_id > 0:
+                headers["X-DAV-Relay-Slot"] = str(self.slot_id)
+            if self.multiplex_slots and self.role == "S":
+                headers["X-DAV-Relay-Multiplex"] = "1"
             if self._host_header:
                 headers["Host"] = self._host_header
 

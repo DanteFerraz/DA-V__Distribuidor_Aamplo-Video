@@ -401,15 +401,37 @@ def test_crit05_per_peer_gate_isolation_shell_policy_and_host_override(monkeypat
         capturer=_DummyCap(),
         encoder=enc,
         pin="333-444",
-        initial_permissions={"allow_input": True, "allow_files": True},
+        initial_permissions={"allow_input": True, "allow_files": True, "allow_clipboard": True},
+        require_host_approval=True,
     )
     try:
-        extra = sw._create_extra_peer_entry(os.urandom(16), ("127.0.0.1", 40001))
+        # Peer v5.4+ recebe gate isolado; NUNCA herda allow_files/allow_clipboard/allow_shell/admin_elevated,
+        # e com require_host_approval=True permanece bloqueado ate approve_peer()
+        n_ext = os.urandom(16)
+        extra = sw._create_extra_peer_entry(n_ext, ("127.0.0.1", 40001), legacy_peer=False)
+        sw._extra_peers[n_ext] = extra
         assert extra["gate"] is not sw.security_gate
         assert sw.security_gate.permissions.allow_input is True
+        assert extra["approved"] is False
         assert extra["gate"].permissions.allow_input is False
         assert extra["gate"].permissions.allow_files is False
+        assert extra["gate"].permissions.allow_clipboard is False
         assert extra["gate"].permissions.allow_shell is False
+        assert extra["gate"].permissions.admin_elevated is False
+
+        # Apos aprovacao v5.4+ com grant_control=True, libera apenas teclado+mouse (nunca arquivos/clipboard/shell)
+        assert sw.approve_peer(extra["peer_id"], grant_control=True) is True
+        assert extra["gate"].permissions.allow_keyboard is True
+        assert extra["gate"].permissions.allow_mouse is True
+        assert extra["gate"].permissions.allow_files is False
+        assert extra["gate"].permissions.allow_clipboard is False
+        assert extra["gate"].permissions.allow_shell is False
+
+        # Peer legado v5.3 permanece estritamente fail-closed mesmo em modo sem aprovacao
+        extra_legacy = sw._create_extra_peer_entry(os.urandom(16), ("127.0.0.1", 40002), legacy_peer=True)
+        assert extra_legacy["gate"].permissions.allow_keyboard is False
+        assert extra_legacy["gate"].permissions.allow_mouse is False
+        assert extra_legacy["gate"].permissions.allow_input is False
     finally:
         sw.gamepad_hub.close()
         enc.close()

@@ -13,6 +13,7 @@ Fonte unica de verdade compartilhada entre `StreamEngineService` e os workers de
 from __future__ import annotations
 
 import collections
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -60,6 +61,8 @@ from src.dav.modules.transport_p2p.packetizer import (
 from src.dav.modules.transport_p2p.sqp_controller import (
     FrameBudget,
     MicroPacer,
+    MultiPeerBitrateCoordinator,
+    MultiPeerInterleavedPacer,
     SqpAckData,
     SqpReceiverTracker,
     SqpSenderController,
@@ -243,6 +246,43 @@ def query_direct_endpoint_mode(
             sock.close()
         except Exception:
             pass
+
+
+@dataclass(frozen=True)
+class PreparedVideoShards:
+    """Fragmentos de video + paridades FEC GF(2^8) computados uma unica vez por classe de MTU."""
+
+    max_chunk: int
+    chunks: Tuple[bytes, ...]
+    parity_payloads: Tuple[bytes, ...]
+    is_keyframe: bool
+    ts_us: int
+
+
+def prepare_video_shards(
+    compressed_payload: bytes,
+    *,
+    max_chunk: int,
+    is_keyframe: bool,
+    max_parity_m: int,
+    ts_us: Optional[int] = None,
+) -> Optional[PreparedVideoShards]:
+    """Fatia o quadro H.264 e gera paridades Cauchy Reed-Solomon uma unica vez por classe de MTU."""
+    if not compressed_payload:
+        return None
+    chunks = split_chunks(compressed_payload, max_chunk=int(max_chunk))
+    if not chunks:
+        return None
+    eff_ts = int(ts_us) if ts_us is not None else int(time.time_ns() // 1000)
+    m_par = max(0, int(max_parity_m))
+    parities = FecEncoder.encode_shards(chunks, parity_count=m_par) if m_par > 0 else []
+    return PreparedVideoShards(
+        max_chunk=int(max_chunk),
+        chunks=tuple(chunks),
+        parity_payloads=tuple(parities),
+        is_keyframe=bool(is_keyframe),
+        ts_us=eff_ts,
+    )
 
 
 class DataPlaneSender:
@@ -478,6 +518,90 @@ class DataPlaneSender:
         self.pacer.enqueue_high_priority(pkt)
         self.pacer.flush_high_priority()
         return True
+
+    def choose_fec_parity(self, k_data: int, is_keyframe: bool) -> int:
+        eff_owd_for_fec = self.sqp.owd_gradient_ms if self.sqp.loss_rate >= 0.005 else 0.0
+        return AdaptiveFecPolicy.choose_parity(
+            k_data=k_data,
+            is_keyframe=is_keyframe,
+            loss_rate=self.sqp.loss_rate,
+            owd_gradient_ms=eff_owd_for_fec,
+        )
+
+    def build_encrypted_video_datagrams(
+        self,
+        prepared: PreparedVideoShards,
+        parity_count: Optional[int] = None,
+        pir_mode: bool = False,
+    ) -> Tuple[List[bytes], int, int]:
+        """
+        Cifra fragmentos/FEC pre-computados (`PreparedVideoShards`) com o `_CipherEpoch`
+        proprio deste peer (zero recalculo de Reed-Solomon, zero lock por fragmento).
+        Retorna `(datagrams, frame_id, m_parity_used)`.
+        """
+        cipher = self.pake.cipher
+        if cipher is None or not self.pake.confirmed or not prepared.chunks:
+            return [], 0, 0
+
+        epoch_snap = cipher.active_tx_epoch()
+        self._video_frame_id += 1
+        frame_id = self._video_frame_id
+        chunks = prepared.chunks
+        k_data = len(chunks)
+        want_m = self.choose_fec_parity(k_data, prepared.is_keyframe) if parity_count is None else max(0, int(parity_count))
+        m_parity = min(want_m, len(prepared.parity_payloads))
+        self.last_fec_parity_m = m_parity
+
+        extra_flags = (
+            (FLAG_KEYFRAME if prepared.is_keyframe else 0)
+            | (FLAG_FEC if m_parity > 0 else 0)
+            | (FLAG_PIR if pir_mode else 0)
+        )
+        datagrams: List[bytes] = []
+
+        for frag_idx, chunk in enumerate(chunks):
+            seq = self._next_video_seq()
+            pkt_flags = extra_flags | (FLAG_LAST_FRAG if frag_idx == k_data - 1 else 0)
+            datagrams.append(
+                pack_datagram(
+                    PT_VIDEO,
+                    chunk,
+                    frame_id=frame_id,
+                    seq_num=seq,
+                    frag_idx=frag_idx,
+                    frag_tot=k_data,
+                    flags=pkt_flags,
+                    ts_us=prepared.ts_us,
+                    aead_cipher=cipher,
+                    epoch_snapshot=epoch_snap,
+                )
+            )
+
+        if m_parity > 0:
+            parities = prepared.parity_payloads[:m_parity]
+            for p_idx, p_payload in enumerate(parities):
+                seq = self._next_video_seq()
+                datagrams.append(
+                    pack_datagram(
+                        PT_FEC,
+                        p_payload,
+                        frame_id=frame_id,
+                        seq_num=seq,
+                        frag_idx=p_idx,
+                        frag_tot=len(parities),
+                        flags=FLAG_FEC | (FLAG_KEYFRAME if prepared.is_keyframe else 0),
+                        ts_us=prepared.ts_us,
+                        aead_cipher=cipher,
+                        epoch_snapshot=epoch_snap,
+                    )
+                )
+            self.fec_shards_sent += len(parities)
+
+        return datagrams, frame_id, m_parity
+
+    def record_video_frame_dispatched(self, frame_id: int, bytes_sent: int) -> None:
+        if frame_id > 0 and bytes_sent > 0:
+            self.sqp.record_frame_sent(frame_id, bytes_sent)
 
     def send_video_frame(
         self,
