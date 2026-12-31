@@ -20,12 +20,31 @@ from src.dav.modules.codec.base import BaseEncoder, MAGIC_H264, MAGIC_HEVC, MAGI
 
 logger = logging.getLogger("DAV.Codec.Encoder")
 
+# Constantes FFmpeg / PyAV para espaco de cor ITU-R BT.709 (faixa MPEG padrao)
+_CS_BT709 = 1
+_PRI_BT709 = 1
+_TRC_BT709 = 1
+_RANGE_MPEG = 1
+
+VALID_FIDELITY_PROFILES = ("auto", "fidelity_444", "balanced_420")
+
+
+def normalize_fidelity_profile(profile: Optional[str]) -> str:
+    raw = str(profile or "auto").strip().lower()
+    if raw in ("444", "fidelity_444", "high444", "1:1", "fidelidade"):
+        return "fidelity_444"
+    if raw in ("420", "balanced_420", "light", "leve", "balanced"):
+        return "balanced_420"
+    return "auto"
+
+
 HAS_AV = False
 try:
     import av
+    from av.video.reformatter import VideoReformatter
     HAS_AV = True
 except ImportError:
-    pass
+    VideoReformatter = None  # type: ignore[assignment]
 
 HAS_CV2 = False
 try:
@@ -49,6 +68,7 @@ class VideoEncoder(BaseEncoder):
         height: int = 1080,
         fps: int = 60,
         bitrate_kbps: int = 12000,
+        fidelity_profile: str = "auto",
     ):
         self.requested_codec = codec_type.lower()
         self.codec_type = self.requested_codec
@@ -57,8 +77,11 @@ class VideoEncoder(BaseEncoder):
         self.height = height
         self.fps = max(1, fps)
         self.bitrate_kbps = bitrate_kbps
+        self.fidelity_profile = normalize_fidelity_profile(fidelity_profile)
+        self.active_pixel_format = "yuv420p"
 
         self._av_codec = None
+        self._reformatter = VideoReformatter() if (HAS_AV and VideoReformatter is not None) else None
         self._wire_magic = MAGIC_H264
         self._current_quality = 75
         self._target_frame_bytes = int((bitrate_kbps * 1024 / 8) / self.fps)
@@ -74,98 +97,221 @@ class VideoEncoder(BaseEncoder):
 
         self._init_encoder()
 
+    def _candidate_pixel_formats(self) -> tuple[str, ...]:
+        if self.fidelity_profile == "fidelity_444":
+            return ("yuv444p", "yuv420p")
+        if self.fidelity_profile == "auto" and self.bitrate_kbps >= 10000:
+            return ("yuv444p", "yuv420p")
+        return ("yuv420p",)
+
+    @staticmethod
+    def _tag_bt709_context(ctx) -> None:
+        try:
+            ctx.colorspace = _CS_BT709
+            ctx.color_primaries = _PRI_BT709
+            ctx.color_trc = _TRC_BT709
+            ctx.color_range = _RANGE_MPEG
+        except Exception:
+            pass
+
     def _init_encoder(self) -> None:
         if self.codec_type in ("raw", "jpeg"):
             self.active_backend_name = self.codec_type.upper()
+            self.active_pixel_format = "bgra"
             return
 
         if not HAS_AV:
             self.codec_type = "jpeg" if HAS_CV2 else "raw"
             self.active_backend_name = self.codec_type.upper()
+            self.active_pixel_format = "bgra"
             return
 
         maxrate_kbps = max(1200, int(self.bitrate_kbps * 1.25))
         bufsize_kbps = max(1600, int(self.bitrate_kbps * 0.50))
+        pix_candidates = self._candidate_pixel_formats()
 
-        # 1. Tentativa primária: NVENC GPU (perfil p1 ULL com VBV suave para conter mega-IDRs)
+        # 1. Tentativa primaria: NVENC GPU (BT.709, p4 VBR CQ + Spatial AQ, croma 4:4:4 com fallback 4:2:0)
         if self.codec_type in ("h264_nvenc", "hevc_nvenc"):
-            try:
-                ctx = av.CodecContext.create(self.codec_type, "w")
-                ctx.width = self.width
-                ctx.height = self.height
-                ctx.pix_fmt = "yuv420p"
-                ctx.time_base = Fraction(1, self.fps)
-                ctx.bit_rate = self.bitrate_kbps * 1000
-                ctx.max_b_frames = 0
-                nv_opts = {
-                    "preset": "p1",
-                    "tune": "ull",
-                    "zerolatency": "1",
-                    "rc-lookahead": "0",
-                    "surfaces": "2",
-                    "delay": "0",
-                    "rc": "cbr",
-                    "b": f"{self.bitrate_kbps}k",
-                    "g": str(self.fps * 2),
-                    "forced-idr": "1",
-                    "repeat-headers": "1",
-                    "bf": "0",
-                    "b_ref_mode": "disabled",
-                }
-                if self._vbv_clamp_active:
-                    nv_opts["maxrate"] = f"{maxrate_kbps}k"
-                    nv_opts["bufsize"] = f"{bufsize_kbps}k"
-                ctx.options = nv_opts
-                ctx.open()
-                self._av_codec = ctx
-                self._wire_magic = MAGIC_HEVC if self.codec_type == "hevc_nvenc" else MAGIC_H264
-                self.active_backend_name = self.codec_type.upper()
-                logger.info(f"[Codec] NVENC GPU ativo: {self.width}x{self.height} @ {self.fps} FPS ({self.bitrate_kbps}k).")
-                return
-            except Exception as exc:
-                logger.warning(f"[Codec] {self.codec_type} indisponível ({exc}). Alternando para libx264...")
+            last_nv_err: Optional[Exception] = None
+            for pix_fmt in pix_candidates:
+                is_444 = pix_fmt == "yuv444p"
+                cq_val = "18" if is_444 else "19"
+                base_profile = {"profile": "high444p"} if (self.codec_type == "h264_nvenc" and is_444) else {}
+                option_tiers = [
+                    {
+                        "preset": "p4",
+                        "tune": "ull",
+                        "zerolatency": "1",
+                        "rc-lookahead": "0",
+                        "surfaces": "2",
+                        "delay": "0",
+                        "rc": "vbr",
+                        "cq": cq_val,
+                        "spatial-aq": "1",
+                        "aq-strength": "8",
+                        "b": f"{self.bitrate_kbps}k",
+                        "maxrate": f"{maxrate_kbps}k",
+                        "bufsize": f"{bufsize_kbps}k",
+                        "g": str(self.fps * 2),
+                        "forced-idr": "1",
+                        "repeat-headers": "1",
+                        "bf": "0",
+                        "b_ref_mode": "disabled",
+                        **base_profile,
+                    },
+                    {
+                        "preset": "p1",
+                        "tune": "ull",
+                        "zerolatency": "1",
+                        "rc-lookahead": "0",
+                        "surfaces": "2",
+                        "delay": "0",
+                        "rc": "cbr",
+                        "b": f"{self.bitrate_kbps}k",
+                        "g": str(self.fps * 2),
+                        "forced-idr": "1",
+                        "repeat-headers": "1",
+                        "bf": "0",
+                        "b_ref_mode": "disabled",
+                        **base_profile,
+                    },
+                ]
+                for nv_opts in option_tiers:
+                    try:
+                        ctx = av.CodecContext.create(self.codec_type, "w")
+                        ctx.width = self.width
+                        ctx.height = self.height
+                        ctx.pix_fmt = pix_fmt
+                        ctx.time_base = Fraction(1, self.fps)
+                        ctx.bit_rate = self.bitrate_kbps * 1000
+                        ctx.gop_size = self.fps * 2
+                        ctx.max_b_frames = 0
+                        self._tag_bt709_context(ctx)
+                        if self._vbv_clamp_active and "maxrate" not in nv_opts:
+                            nv_opts["maxrate"] = f"{maxrate_kbps}k"
+                            nv_opts["bufsize"] = f"{bufsize_kbps}k"
+                        ctx.options = nv_opts
+                        ctx.open()
+                        self._av_codec = ctx
+                        self._wire_magic = MAGIC_HEVC if self.codec_type == "hevc_nvenc" else MAGIC_H264
+                        self.active_pixel_format = pix_fmt
+                        chroma_tag = "444" if is_444 else "420"
+                        self.active_backend_name = f"{self.codec_type.upper()}_{chroma_tag}"
+                        logger.info(
+                            "[Codec] NVENC GPU ativo (%s BT.709, preset=%s, rc=%s): %dx%d @ %d FPS (%dk).",
+                            pix_fmt,
+                            nv_opts.get("preset", "?"),
+                            nv_opts.get("rc", "?"),
+                            self.width,
+                            self.height,
+                            self.fps,
+                            self.bitrate_kbps,
+                        )
+                        return
+                    except Exception as exc:
+                        last_nv_err = exc
+                        continue
+            logger.warning(f"[Codec] {self.codec_type} indisponível ({last_nv_err}). Alternando para libx264...")
 
-        # 2. Fallback universal: libx264 multi-core SIMD sem estrangulamento VBV por padrao
+        # 2. Fallback universal: libx264 multi-core SIMD com BT.709 (4:4:4 com fallback 4:2:0)
         cpu_threads = min(8, max(4, os.cpu_count() or 4))
         for sw_name in ("libx264", "h264"):
-            try:
-                ctx = av.CodecContext.create(sw_name, "w")
-                ctx.width = self.width
-                ctx.height = self.height
-                ctx.pix_fmt = "yuv420p"
-                ctx.time_base = Fraction(1, self.fps)
-                ctx.bit_rate = self.bitrate_kbps * 1000
-                ctx.max_b_frames = 0
-                ctx.thread_count = cpu_threads
-                x264_params = (
-                    f"repeat-headers=1:keyint={self.fps * 2}:min-keyint=1:"
-                    f"sliced-threads=1:threads={cpu_threads}:sync-lookahead=0:rc-lookahead=0"
-                )
-                sw_opts = {
-                    "preset": "ultrafast",
-                    "tune": "zerolatency",
-                    "b": f"{self.bitrate_kbps}k",
-                }
-                if self._vbv_clamp_active:
-                    sw_opts["maxrate"] = f"{maxrate_kbps}k"
-                    sw_opts["bufsize"] = f"{bufsize_kbps}k"
-                    x264_params += f":vbv-maxrate={maxrate_kbps}:vbv-bufsize={bufsize_kbps}"
-                sw_opts["x264-params"] = x264_params
-                ctx.options = sw_opts
-                ctx.open()
-                self._av_codec = ctx
-                self.codec_type = "libx264"
-                self._wire_magic = MAGIC_H264
-                self.active_backend_name = "LIBX264_ULL"
-                logger.info(f"[Codec] libx264 ativo: {self.width}x{self.height} @ {self.fps} FPS ({cpu_threads} threads).")
-                return
-            except Exception:
-                continue
+            for pix_fmt in pix_candidates:
+                is_444 = pix_fmt == "yuv444p"
+                try:
+                    ctx = av.CodecContext.create(sw_name, "w")
+                    ctx.width = self.width
+                    ctx.height = self.height
+                    ctx.pix_fmt = pix_fmt
+                    ctx.time_base = Fraction(1, self.fps)
+                    ctx.bit_rate = self.bitrate_kbps * 1000
+                    ctx.gop_size = self.fps * 2
+                    ctx.max_b_frames = 0
+                    ctx.thread_count = cpu_threads
+                    self._tag_bt709_context(ctx)
+                    x264_params = (
+                        f"repeat-headers=1:keyint={self.fps * 2}:min-keyint=1:"
+                        f"sliced-threads=1:threads={cpu_threads}:sync-lookahead=0:rc-lookahead=0:"
+                        "colorprim=bt709:transfer=bt709:colormatrix=bt709"
+                    )
+                    sw_opts = {
+                        "preset": "ultrafast",
+                        "tune": "zerolatency",
+                        "b": f"{self.bitrate_kbps}k",
+                    }
+                    if is_444:
+                        sw_opts["profile"] = "high444"
+                    if self._vbv_clamp_active:
+                        sw_opts["maxrate"] = f"{maxrate_kbps}k"
+                        sw_opts["bufsize"] = f"{bufsize_kbps}k"
+                        x264_params += f":vbv-maxrate={maxrate_kbps}:vbv-bufsize={bufsize_kbps}"
+                    sw_opts["x264-params"] = x264_params
+                    ctx.options = sw_opts
+                    ctx.open()
+                    self._av_codec = ctx
+                    self.codec_type = "libx264"
+                    self._wire_magic = MAGIC_H264
+                    self.active_pixel_format = pix_fmt
+                    chroma_tag = "444" if is_444 else "420"
+                    self.active_backend_name = f"LIBX264_{chroma_tag}"
+                    logger.info(
+                        "[Codec] libx264 ativo (%s BT.709): %dx%d @ %d FPS (%d threads).",
+                        pix_fmt,
+                        self.width,
+                        self.height,
+                        self.fps,
+                        cpu_threads,
+                    )
+                    return
+                except Exception:
+                    continue
 
         # 3. Fallback final RAW
         self.codec_type = "raw"
         self.active_backend_name = "RAW"
+        self.active_pixel_format = "bgra"
         self._av_codec = None
+
+    def _prepare_av_frame(self, frame_bgra: np.ndarray):
+        channels = frame_bgra.shape[2] if len(frame_bgra.shape) == 3 else 1
+        src_fmt = "bgra" if channels == 4 else "bgr24"
+        raw_frame = av.VideoFrame.from_ndarray(frame_bgra, format=src_fmt)
+        target_fmt = self.active_pixel_format or "yuv420p"
+        if self._reformatter is not None:
+            try:
+                av_frame = self._reformatter.reformat(
+                    raw_frame,
+                    width=self.width,
+                    height=self.height,
+                    format=target_fmt,
+                    dst_colorspace=_CS_BT709,
+                    dst_color_range=_RANGE_MPEG,
+                    threads=4,
+                )
+            except Exception:
+                av_frame = raw_frame.reformat(
+                    width=self.width,
+                    height=self.height,
+                    format=target_fmt,
+                    dst_colorspace=_CS_BT709,
+                    dst_color_range=_RANGE_MPEG,
+                )
+        else:
+            av_frame = raw_frame.reformat(
+                width=self.width,
+                height=self.height,
+                format=target_fmt,
+                dst_colorspace=_CS_BT709,
+                dst_color_range=_RANGE_MPEG,
+            )
+        try:
+            av_frame.colorspace = _CS_BT709
+            av_frame.color_primaries = _PRI_BT709
+            av_frame.color_trc = _TRC_BT709
+            av_frame.color_range = _RANGE_MPEG
+        except Exception:
+            pass
+        return av_frame
 
     def request_keyframe(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -207,25 +353,7 @@ class VideoEncoder(BaseEncoder):
 
         if self._av_codec is not None:
             try:
-                src_h, src_w = frame_bgra.shape[0], frame_bgra.shape[1]
-                channels = frame_bgra.shape[2] if len(frame_bgra.shape) == 3 else 1
-                needs_scale = (src_w != self.width) or (src_h != self.height)
-
-                # Escala + conversão em passe único via C/AVX2
-                if not needs_scale and HAS_CV2 and channels == 4:
-                    yuv = cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2YUV_I420)
-                    av_frame = av.VideoFrame.from_ndarray(yuv, format="yuv420p")
-                elif not needs_scale and HAS_CV2 and channels == 3:
-                    yuv = cv2.cvtColor(frame_bgra, cv2.COLOR_BGR2YUV_I420)
-                    av_frame = av.VideoFrame.from_ndarray(yuv, format="yuv420p")
-                elif channels == 4:
-                    av_frame = av.VideoFrame.from_ndarray(frame_bgra, format="bgra").reformat(
-                        width=self.width, height=self.height, format="yuv420p", interpolation=1
-                    )
-                else:
-                    av_frame = av.VideoFrame.from_ndarray(frame_bgra, format="bgr24").reformat(
-                        width=self.width, height=self.height, format="yuv420p", interpolation=1
-                    )
+                av_frame = self._prepare_av_frame(frame_bgra)
 
                 av_frame.pts = self._frame_seq
                 if self._force_next_idr or self._frame_seq == 1:

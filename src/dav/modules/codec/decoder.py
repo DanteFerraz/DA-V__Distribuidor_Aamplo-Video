@@ -20,9 +20,10 @@ logger = logging.getLogger("DAV.Codec.Decoder")
 HAS_AV = False
 try:
     import av
+    from av.video.reformatter import VideoReformatter
     HAS_AV = True
 except ImportError:
-    pass
+    VideoReformatter = None  # type: ignore[assignment]
 
 HAS_CV2 = False
 try:
@@ -41,7 +42,11 @@ class VideoDecoder(BaseDecoder):
     def __init__(self):
         self._h264_dec = None
         self._hevc_dec = None
+        self._reformatter = VideoReformatter() if (HAS_AV and VideoReformatter is not None) else None
         self.last_decode_corrupted: bool = False
+        self.last_pixel_format: str = ""
+        self.last_colorspace: int = 0
+        self.last_color_range: int = 0
 
     def flush(self) -> None:
         """Limpa o DPB interno dos decodificadores H.264/HEVC antes de um IDR limpo."""
@@ -82,22 +87,37 @@ class VideoDecoder(BaseDecoder):
         return self._hevc_dec
 
     def _convert_frame_to_bgr(self, frame) -> np.ndarray:
-        """Converte AVFrame decodificado para matriz BGR24 C-contígua pronta para QImage."""
-        arr = None
+        """Converte AVFrame decodificado (4:4:4 ou 4:2:0, BT.709/BT.601) para BGR24 C-contiguo."""
         try:
-            arr = frame.to_ndarray(format="bgr24")
+            self.last_pixel_format = str(getattr(frame.format, "name", "") or "")
+            self.last_colorspace = int(getattr(frame, "colorspace", 0) or 0)
+            self.last_color_range = int(getattr(frame, "color_range", 0) or 0)
         except Exception:
-            if HAS_CV2:
-                try:
-                    fmt = frame.format.name
-                    if fmt == "yuv420p":
-                        arr = cv2.cvtColor(frame.to_ndarray(), cv2.COLOR_YUV2BGR_I420)
-                    elif fmt == "nv12":
-                        arr = cv2.cvtColor(frame.to_ndarray(), cv2.COLOR_YUV2BGR_NV12)
-                except Exception:
-                    arr = None
-            if arr is None:
-                arr = frame.to_ndarray()
+            pass
+
+        arr = None
+        if self._reformatter is not None:
+            try:
+                bgr_frame = self._reformatter.reformat(frame, format="bgr24", threads=4)
+                arr = bgr_frame.to_ndarray()
+            except Exception:
+                arr = None
+
+        if arr is None:
+            try:
+                arr = frame.to_ndarray(format="bgr24")
+            except Exception:
+                if HAS_CV2:
+                    try:
+                        fmt = frame.format.name
+                        if fmt == "yuv420p":
+                            arr = cv2.cvtColor(frame.to_ndarray(), cv2.COLOR_YUV2BGR_I420)
+                        elif fmt == "nv12":
+                            arr = cv2.cvtColor(frame.to_ndarray(), cv2.COLOR_YUV2BGR_NV12)
+                    except Exception:
+                        arr = None
+                if arr is None:
+                    arr = frame.to_ndarray()
 
         # Proteção contra non-contiguous strides em resoluções como 1366x768
         if arr is not None and not arr.flags["C_CONTIGUOUS"]:

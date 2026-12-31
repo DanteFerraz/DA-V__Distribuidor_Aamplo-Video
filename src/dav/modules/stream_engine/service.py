@@ -264,6 +264,7 @@ class StreamEngineService:
         unattended_perms: Optional[Dict[str, bool]] = None,
         standby_capture: bool = False,
         routing_pin: str = "",
+        fidelity_profile: str = "auto",
     ) -> ServiceResult[Dict[str, Any]]:
         """Inicia uma sessao de transmissao em thread via `SenderWorker`."""
         if self.is_transmitting or self.is_receiving:
@@ -283,7 +284,12 @@ class StreamEngineService:
         capturer = cap_res.data
 
         enc_res = self.codec_service.create_encoder(
-            codec_type=codec_type, width=width, height=height, fps=fps, bitrate_kbps=bitrate_kbps
+            codec_type=codec_type,
+            width=width,
+            height=height,
+            fps=fps,
+            bitrate_kbps=bitrate_kbps,
+            fidelity_profile=fidelity_profile,
         )
         if not enc_res.is_success or enc_res.data is None:
             capturer.close()
@@ -542,6 +548,7 @@ class StreamEngineService:
         initial_packet: Optional[bytes] = None,
         initial_addr: Optional[Tuple[str, int]] = None,
         inherited_endpoint_info: Optional[Dict[str, object]] = None,
+        fidelity_profile: str = "auto",
     ) -> bool:
         self._user_sender_stats_callback = on_sender_stats or (lambda *a: None)
         self._user_p2p_event_callback = on_p2p_event
@@ -598,6 +605,7 @@ class StreamEngineService:
                 initial_packet,
                 initial_addr,
                 inherited_endpoint_info,
+                fidelity_profile,
             ),
         )
         self._sender_process.start()
@@ -720,6 +728,7 @@ class StreamEngineService:
         initial_packet: Optional[bytes] = None,
         initial_addr: Optional[Tuple[str, int]] = None,
         inherited_endpoint_info: Optional[Dict[str, object]] = None,
+        fidelity_profile: str = "auto",
     ) -> bool:
         """Promove socket UDP passivo do PresenceAgent para DAV-Sender-Engine em Zero-Gap."""
         return self.start_sender(

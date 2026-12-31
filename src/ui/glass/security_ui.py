@@ -19,18 +19,30 @@ Fornece:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+import ctypes
+import os
+import sys
+from typing import Callable, Dict, List, Optional
 
 from src.dav.modules.remote_desktop.unattended_store import MIN_UNATTENDED_PASSWORD_LEN
+from src.ui.glass import icons as glass_icons
 from src.ui.qt_compat import (
     QApplication,
+    QBrush,
     QCheckBox,
+    QColor,
     QDialog,
+    QFont,
+    QFontMetrics,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPainter,
+    QPen,
+    QPoint,
     QPushButton,
+    QRectF,
     QScrollArea,
     Qt,
     QTimer,
@@ -230,10 +242,182 @@ class HostApprovalDialog(QDialog):
         self.reject()
 
 
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+def _format_transmission_mode_badge(route_mode: str, unattended: bool = False) -> str:
+    raw = str(route_mode or "").strip().lower()
+    if "wss" in raw or "http" in raw or "relay" in raw:
+        return "RELAY"
+    if "lan" in raw:
+        return "LAN"
+    if "ipv6" in raw:
+        return "IPv6"
+    if "p2p" in raw or "wan" in raw:
+        return "P2P"
+    if unattended:
+        return "NAO SUP."
+    return "AO VIVO"
+
+
+class _PillIconButton(QPushButton):
+    """Botao-icone circular compacto integrado a pilula discreta do Host."""
+
+    def __init__(
+        self,
+        draw_fn: Callable[[QPainter, QRectF, float, QColor], None],
+        base_color: QColor,
+        hover_bg: QColor,
+        tooltip: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._draw_fn = draw_fn
+        self._base_color = QColor(base_color)
+        self._hover_bg = QColor(hover_bg)
+        self._hovered = False
+        self.setFixedSize(22, 22)
+        self.setFlat(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rc = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        if self._hovered:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._hover_bg)
+            p.drawEllipse(rc)
+        icon_rc = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
+        alpha = 1.0 if self._hovered else 0.86
+        self._draw_fn(p, icon_rc, alpha, self._base_color)
+        p.end()
+
+
+class _HostPillStatusStrip(QWidget):
+    """Faixa interna desenhada em QPainter com tipo de transmissao, pares e dispositivos ativos."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.mode_badge: str = "AO VIVO"
+        self.peer_count: int = 0
+        self.active_devices: List[str] = []
+        self._font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        self.setFixedHeight(30)
+        self._recompute_width()
+
+    def set_state(self, mode_badge: str, peer_count: int, active_devices: List[str]) -> None:
+        self.mode_badge = str(mode_badge or "AO VIVO")
+        self.peer_count = max(0, int(peer_count))
+        self.active_devices = list(active_devices)
+        self._recompute_width()
+        self.update()
+
+    def _recompute_width(self) -> None:
+        fm = QFontMetrics(self._font)
+        mode_w = fm.horizontalAdvance(self.mode_badge)
+        peer_txt = str(self.peer_count)
+        peer_txt_w = fm.horizontalAdvance(peer_txt)
+        # dot(12) + mode + sep(12) + peers_icon(14) + gap(4) + count
+        w = 4 + 12 + mode_w + 13 + 14 + 4 + peer_txt_w
+        if self.active_devices:
+            w += 13 + len(self.active_devices) * 14 + max(0, len(self.active_devices) - 1) * 6
+        w += 4
+        self.setFixedWidth(max(86, int(w)))
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cy = self.height() / 2.0
+        x = 4.0
+
+        # 1. Indicador discreto de atividade (esmeralda com peer conectado / ambar em espera)
+        dot_color = QColor("#34d399") if self.peer_count > 0 else QColor("#fbbf24")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(dot_color)
+        p.drawEllipse(QRectF(x, cy - 3.2, 6.4, 6.4))
+        x += 12.0
+
+        # 2. Tipo de transmissao (P2P / LAN / IPv6 / RELAY / NAO SUP. / AO VIVO)
+        p.setFont(self._font)
+        fm = QFontMetrics(self._font)
+        mode_w = fm.horizontalAdvance(self.mode_badge)
+        p.setPen(QColor("#e2f7f5"))
+        p.drawText(QRectF(x, 0.0, mode_w + 2.0, float(self.height())), Qt.AlignmentFlag.AlignVCenter, self.mode_badge)
+        x += mode_w + 6.0
+
+        # 3. Separador vertical
+        p.setPen(QPen(QColor(255, 255, 255, 65), 1.0))
+        p.drawLine(int(round(x)), 7, int(round(x)), self.height() - 7)
+        x += 7.0
+
+        # 4. Icone de pares conectados + contador
+        peers_box = QRectF(x, cy - 7.0, 14.0, 14.0)
+        peers_col = QColor("#86efac") if self.peer_count > 0 else QColor(226, 232, 240, 210)
+        glass_icons.draw_peers(p, peers_box, alpha=0.96, shadow=False, color=peers_col)
+        x += 18.0
+
+        peer_txt = str(self.peer_count)
+        peer_w = fm.horizontalAdvance(peer_txt)
+        p.setPen(peers_col)
+        p.drawText(QRectF(x, 0.0, peer_w + 2.0, float(self.height())), Qt.AlignmentFlag.AlignVCenter, peer_txt)
+        x += peer_w
+
+        # 5. Icones dos dispositivos / interacoes habilitados no momento
+        if self.active_devices:
+            x += 6.0
+            p.setPen(QPen(QColor(255, 255, 255, 65), 1.0))
+            p.drawLine(int(round(x)), 7, int(round(x)), self.height() - 7)
+            x += 7.0
+
+            mint = QColor("#86efac")
+            cyan = QColor("#7dd3fc")
+            amber = QColor("#fde68a")
+            for idx, dev in enumerate(self.active_devices):
+                if idx > 0:
+                    x += 6.0
+                box = QRectF(x, cy - 7.0, 14.0, 14.0)
+                if dev == "keyboard":
+                    glass_icons.draw_keyboard(p, box, alpha=0.96, shadow=False, color=mint)
+                elif dev == "mouse":
+                    glass_icons.draw_mouse(p, box, alpha=0.96, shadow=False, color=mint)
+                elif dev == "gamepad":
+                    glass_icons.draw_gamepad(p, box, alpha=0.96, active=True, shadow=False, color=mint)
+                elif dev == "audio":
+                    glass_icons.draw_speaker(p, box, alpha=0.94, muted=False, shadow=False, color=cyan)
+                elif dev == "clipboard":
+                    glass_icons.draw_clipboard(p, box, alpha=0.94, shadow=False, color=mint)
+                elif dev == "files":
+                    glass_icons.draw_files(p, box, alpha=0.94, shadow=False, color=mint)
+                elif dev == "admin":
+                    glass_icons.draw_shield(p, box, alpha=0.96, checked=True, shadow=False, color=amber)
+                x += 14.0
+        p.end()
+
+
 class HostSessionBanner(QWidget):
     """
-    Banner flutuante persistente de privacidade no topo da tela do Host.
-    Permanece visivel mesmo quando a janela principal do DA-V esta minimizada.
+    Pilula flutuante discreta de transparencia no topo da tela do Host.
+    Segue a linguagem visual da capsula HUD do cliente, exibindo tipo de transmissao,
+    pares conectados e icones dos dispositivos ativos no momento.
+    No Windows aplica WDA_EXCLUDEFROMCAPTURE para permanecer visivel localmente ao Host
+    sem aparecer duplicada na captura de video enviada ao cliente.
     """
 
     revoke_requested = Signal()
@@ -248,66 +432,131 @@ class HostSessionBanner(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setStyleSheet("""
-            QWidget#bannerRoot {
-                background-color: rgba(11, 22, 27, 0.94);
-                border: 1px solid rgba(248, 113, 113, 0.72);
-                border-radius: 16px;
-            }
-            QLabel {
-                color: #f8fafc;
-                font-family: 'Segoe UI', Inter, sans-serif;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QPushButton {
-                font-family: 'Segoe UI', Inter, sans-serif;
-                font-size: 11px;
-                font-weight: 700;
-                padding: 4px 10px;
-                border-radius: 10px;
-                border: 1px solid rgba(255, 255, 255, 0.25);
-                background-color: rgba(255, 255, 255, 0.10);
-                color: #ffffff;
-            }
-            QPushButton:hover { background-color: rgba(255, 255, 255, 0.20); }
-            QPushButton#panicBtn {
-                background-color: #b91c1c;
-                border-color: #fca5a5;
-            }
-            QPushButton#panicBtn:hover { background-color: #991b1b; }
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedHeight(30)
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        self._hovered: bool = False
+        self._drag_offset: Optional[QPoint] = None
+        self._user_repositioned: bool = False
+        self._capture_excluded: bool = False
+        self._peer_count: int = 0
+        self._mode_badge: str = "AO VIVO"
+        self._active_device_keys: List[str] = []
 
-        root = QFrame(self)
-        root.setObjectName("bannerRoot")
-        lay = QHBoxLayout(root)
-        lay.setContentsMargins(14, 6, 10, 6)
-        lay.setSpacing(10)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 0, 6, 0)
+        lay.setSpacing(4)
 
-        self.lbl_dot = QLabel("AO VIVO")
-        self.lbl_dot.setStyleSheet(
-            "background-color: #dc2626; color: #ffffff; border-radius: 7px; "
-            "padding: 2px 7px; font-size: 10px; font-weight: 800;"
+        self._status_strip = _HostPillStatusStrip(self)
+        lay.addWidget(self._status_strip)
+
+        # Mantido oculto por compatibilidade de acessibilidade/contratos de resumo textual
+        self.lbl_summary = QLabel("DA-V: Compartilhando Tela (Somente Video)", self)
+        self.lbl_summary.setVisible(False)
+
+        self.btn_revoke = _PillIconButton(
+            draw_fn=lambda p, b, a, c: glass_icons.draw_lock_revoke(p, b, alpha=a, shadow=False, color=c),
+            base_color=QColor("#fde68a"),
+            hover_bg=QColor(251, 191, 36, 56),
+            tooltip="Revogar controle remoto (Ctrl+Alt+Shift+Esc)",
+            parent=self,
         )
-        lay.addWidget(self.lbl_dot)
-
-        self.lbl_summary = QLabel("DA-V: Compartilhando Tela (Somente Video)")
-        lay.addWidget(self.lbl_summary)
-
-        self.btn_revoke = QPushButton("Revogar Controle")
         self.btn_revoke.clicked.connect(self.revoke_requested.emit)
         lay.addWidget(self.btn_revoke)
 
-        self.btn_stop = QPushButton("Encerrar")
-        self.btn_stop.setObjectName("panicBtn")
+        self.btn_stop = _PillIconButton(
+            draw_fn=lambda p, b, a, c: glass_icons.draw_stop_square(p, b, alpha=a, shadow=False, color=c),
+            base_color=QColor("#fca5a5"),
+            hover_bg=QColor(239, 68, 68, 92),
+            tooltip="Encerrar transmissao",
+            parent=self,
+        )
         self.btn_stop.clicked.connect(self.stop_sharing_requested.emit)
         lay.addWidget(self.btn_stop)
 
-        outer.addWidget(root)
         self.adjustSize()
+
+    @property
+    def active_device_keys(self) -> List[str]:
+        return list(self._active_device_keys)
+
+    @property
+    def transmission_type_label(self) -> str:
+        return self._mode_badge
+
+    @property
+    def peer_count(self) -> int:
+        return self._peer_count
+
+    @property
+    def capture_excluded(self) -> bool:
+        return self._capture_excluded
+
+    def _apply_capture_exclusion(self) -> bool:
+        """Exclui a pilula da captura WGC/DWM no Windows mantendo visibilidade local ao Host."""
+        if sys.platform != "win32":
+            return False
+        if os.environ.get("DAV_HEADLESS_SYNTHETIC") == "1":
+            return False
+        try:
+            hwnd = int(self.winId())
+            if hwnd <= 0:
+                return False
+            user32 = ctypes.windll.user32
+            res = bool(user32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE))
+            self._capture_excluded = res
+            return res
+        except Exception:
+            return False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_capture_exclusion()
+        if not self._user_repositioned:
+            self.reposition_top_right()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            self._drag_offset = gpos - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            self.move(gpos - self._drag_offset)
+            self._user_repositioned = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rc = QRectF(0.75, 0.75, self.width() - 1.5, self.height() - 1.5)
+        bg = QColor(8, 52, 70, 224 if self._hovered else 196)
+        border = QColor(255, 255, 255, 205 if self._hovered else 175)
+        p.setBrush(QBrush(bg))
+        p.setPen(QPen(border, 1.25))
+        radius = rc.height() / 2.0
+        p.drawRoundedRect(rc, radius, radius)
+        p.end()
 
     def update_session_state(
         self,
@@ -315,55 +564,81 @@ class HostSessionBanner(QWidget):
         perms: Optional[Dict[str, bool]] = None,
         audio_enabled: bool = True,
         peer_label: str = "",
+        route_mode: str = "",
+        unattended: bool = False,
     ) -> None:
         p = perms or {}
         tags: List[str] = ["TELA"]
-        if audio_enabled:
-            tags.append("AUDIO")
+        active_devs: List[str] = []
+
         allow_kb = bool(p.get("allow_keyboard", p.get("allow_input", False)))
         allow_ms = bool(p.get("allow_mouse", p.get("allow_input", False)))
+        allow_gp = bool(p.get("allow_gamepad", False))
+        allow_cb = bool(p.get("allow_clipboard", False))
+        allow_files = bool(p.get("allow_files", False))
+        admin_on = bool(p.get("admin_elevated", False))
+
+        if audio_enabled:
+            tags.append("AUDIO")
+            active_devs.append("audio")
         if allow_kb and allow_ms:
             tags.append("CONTROLE (TECLADO + MOUSE)")
         elif allow_kb:
             tags.append("CONTROLE (TECLADO)")
         elif allow_ms:
             tags.append("CONTROLE (MOUSE)")
-        if p.get("allow_gamepad"):
+        if allow_kb:
+            active_devs.append("keyboard")
+        if allow_ms:
+            active_devs.append("mouse")
+        if allow_gp:
             tags.append("GAMEPAD")
-        if p.get("allow_clipboard"):
+            active_devs.append("gamepad")
+        if allow_cb:
             tags.append("CLIPBOARD")
-        if p.get("allow_files"):
+            active_devs.append("clipboard")
+        if allow_files:
             tags.append("ARQUIVOS")
-        if p.get("admin_elevated"):
+            active_devs.append("files")
+        if admin_on:
             tags.append("ADMIN")
+            active_devs.append("admin")
 
         if peer_count >= 2:
             who = f"{peer_count} USUARIOS ATIVOS"
         else:
             who = peer_label if peer_label else (f"{peer_count} cliente(s)" if peer_count > 0 else "Standby")
-        self.lbl_summary.setText(f"DA-V [{who}]  |  {' + '.join(tags)}")
-        any_interactive = bool(
-            allow_kb
-            or allow_ms
-            or p.get("allow_gamepad")
-            or p.get("allow_clipboard")
-            or p.get("allow_files")
-            or p.get("admin_elevated")
-        )
+
+        summary = f"DA-V [{who}]  |  {' + '.join(tags)}"
+        self.lbl_summary.setText(summary)
+        self.setToolTip(summary)
+
+        self._peer_count = max(0, int(peer_count))
+        self._mode_badge = _format_transmission_mode_badge(route_mode, unattended=unattended)
+        self._active_device_keys = active_devs
+        self._status_strip.set_state(self._mode_badge, self._peer_count, active_devs)
+
+        any_interactive = bool(allow_kb or allow_ms or allow_gp or allow_cb or allow_files or admin_on)
         self.btn_revoke.setVisible(any_interactive)
         self.adjustSize()
-        self.reposition_top_center()
+        self.update()
+        if not self._user_repositioned:
+            self.reposition_top_right()
 
-    def reposition_top_center(self) -> None:
+    def reposition_top_right(self) -> None:
         try:
             screen = QApplication.primaryScreen()
             if screen is not None:
                 geo = screen.availableGeometry()
-                x = geo.left() + (geo.width() - self.width()) // 2
-                y = geo.top() + 8
-                self.move(x, y)
+                x = geo.right() - self.width() - 16
+                y = geo.top() + 14
+                self.move(max(geo.left() + 8, x), y)
         except Exception:
             pass
+
+    def reposition_top_center(self) -> None:
+        """Mantido por retrocompatibilidade: ancora a pilula no canto superior direito."""
+        self.reposition_top_right()
 
 
 class UriConnectConfirmDialog(QDialog):

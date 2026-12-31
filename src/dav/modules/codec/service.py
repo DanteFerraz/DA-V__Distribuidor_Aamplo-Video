@@ -25,6 +25,7 @@ class CodecService:
         height: int = 1080,
         fps: int = 60,
         bitrate_kbps: int = 12000,
+        fidelity_profile: str = "auto",
     ) -> ServiceResult[VideoEncoder]:
         try:
             enc = VideoEncoder(
@@ -33,6 +34,7 @@ class CodecService:
                 height=height,
                 fps=fps,
                 bitrate_kbps=bitrate_kbps,
+                fidelity_profile=fidelity_profile,
             )
             return ServiceResult.ok(enc, code="ENCODER_READY")
         except Exception as exc:

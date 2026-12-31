@@ -603,11 +603,13 @@ class VideoOverlayControls(QWidget):
     ZONE_FULLSCREEN = 1
     ZONE_REMOTE = 2
     ZONE_GAMEPAD = 3
+    ZONE_CLEAN_VIEW = 4
 
     audio_toggled = Signal()
     fullscreen_toggled = Signal()
     remote_toggled = Signal()
     gamepad_toggled = Signal()
+    clean_view_toggled = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -627,6 +629,8 @@ class VideoOverlayControls(QWidget):
         self._gamepad_active = False
         self._gamepad_allowed = False
         self._gamepad_count = 0
+        self._show_clean_view = False
+        self._clean_view_active = False
         self._hover_zone = -1
         self._relayout()
 
@@ -645,6 +649,23 @@ class VideoOverlayControls(QWidget):
     @property
     def gamepad_active(self) -> bool:
         return self._gamepad_active
+
+    @property
+    def clean_view_active(self) -> bool:
+        return self._clean_view_active
+
+    def set_clean_view_visible(self, visible: bool) -> None:
+        v = bool(visible)
+        if v != self._show_clean_view:
+            self._show_clean_view = v
+            self._relayout()
+            self.update()
+
+    def set_clean_view_active(self, active: bool) -> None:
+        a = bool(active)
+        if a != self._clean_view_active:
+            self._clean_view_active = a
+            self.update()
 
     def set_ui_scale(self, scale: float) -> None:
         if abs(scale - self._scale) >= 0.005:
@@ -702,6 +723,8 @@ class VideoOverlayControls(QWidget):
             zones.append(self.ZONE_REMOTE)
         if self._show_gamepad:
             zones.append(self.ZONE_GAMEPAD)
+        if self._show_clean_view:
+            zones.append(self.ZONE_CLEAN_VIEW)
         zones.extend([self.ZONE_AUDIO, self.ZONE_FULLSCREEN])
         return zones
 
@@ -752,6 +775,8 @@ class VideoOverlayControls(QWidget):
             self.remote_toggled.emit()
         elif zone == self.ZONE_GAMEPAD:
             self.gamepad_toggled.emit()
+        elif zone == self.ZONE_CLEAN_VIEW:
+            self.clean_view_toggled.emit()
         elif zone == self.ZONE_AUDIO:
             self.audio_toggled.emit()
         elif zone == self.ZONE_FULLSCREEN:
@@ -786,6 +811,12 @@ class VideoOverlayControls(QWidget):
                     text = f"Desativar controles / gamepads{suffix} (DualShock, DualSense, Xbox e Genéricos)"
                 else:
                     text = "Ativar controles / gamepads (DualShock, DualSense, Xbox e Genéricos)"
+            elif zone == self.ZONE_CLEAN_VIEW:
+                text = (
+                    "Restaurar interface do cliente (Ctrl+Alt+H)"
+                    if self._clean_view_active
+                    else "Modo Visão Limpa — ocultar toda a interface (Ctrl+Alt+H)"
+                )
             elif zone == self.ZONE_AUDIO:
                 text = "Ativar áudio da transmissão" if self._audio_muted else "Desativar áudio da transmissão"
             elif zone == self.ZONE_FULLSCREEN:
@@ -845,6 +876,8 @@ class VideoOverlayControls(QWidget):
                     p.setFont(bf)
                     p.setPen(QColor(255, 255, 255))
                     p.drawText(badge_rc, Qt.AlignmentFlag.AlignCenter, str(min(9, self._gamepad_count)))
+            elif zone == self.ZONE_CLEAN_VIEW:
+                icons.draw_eye(p, icon_box, alpha=alpha, visible=not self._clean_view_active)
             elif zone == self.ZONE_AUDIO:
                 icons.draw_speaker(p, icon_box, alpha=alpha, muted=self._audio_muted)
             else:

@@ -2055,6 +2055,7 @@ def run_sender_subprocess(
     initial_packet: Optional[bytes] = None,
     initial_addr: Optional[Tuple[str, int]] = None,
     inherited_endpoint_info: Optional[Dict[str, object]] = None,
+    fidelity_profile: str = "auto",
 ):
     """Subprocesso dedicado de captura, compressao e envio UDP a 60 FPS."""
     if sys.platform == "win32":
@@ -2196,10 +2197,15 @@ def run_sender_subprocess(
                 _t0 = time.perf_counter()
                 if frame.width != width or frame.height != height:
                     if _HAS_CV2:
+                        interp = (
+                            cv2.INTER_AREA
+                            if (frame.width > width or frame.height > height)
+                            else cv2.INTER_LINEAR
+                        )
                         with buf_lock:
                             cv2.resize(
                                 frame.frame_buffer, (width, height),
-                                dst=shared_frame_buf, interpolation=cv2.INTER_LINEAR,
+                                dst=shared_frame_buf, interpolation=interp,
                             )
                 else:
                     with buf_lock:
@@ -2459,11 +2465,16 @@ def run_sender_subprocess(
                             arr_src = np.asarray(sct_img, dtype=np.uint8)
                             if arr_src.shape[0] != height or arr_src.shape[1] != width:
                                 if _HAS_CV2:
+                                    interp = (
+                                        cv2.INTER_AREA
+                                        if (arr_src.shape[1] > width or arr_src.shape[0] > height)
+                                        else cv2.INTER_LINEAR
+                                    )
                                     cv2.resize(
                                         arr_src,
                                         (width, height),
                                         dst=arrays[buf_idx],
-                                        interpolation=cv2.INTER_NEAREST,
+                                        interpolation=interp,
                                     )
                                 else:
                                     if cached_src_shape != arr_src.shape[:2]:
@@ -2591,6 +2602,7 @@ def run_sender_subprocess(
         encoder = VideoEncoder(
             codec_type=codec_type, width=width, height=height,
             fps=fps, bitrate_kbps=bitrate_kbps,
+            fidelity_profile=fidelity_profile,
         )
         active_codec_tag = encoder.active_backend_name
 
@@ -2660,6 +2672,7 @@ def run_sender_subprocess(
         encoder = VideoEncoder(
             codec_type=codec_type, width=width, height=height,
             fps=fps, bitrate_kbps=bitrate_kbps,
+            fidelity_profile=fidelity_profile,
         )
         active_codec_tag = encoder.active_backend_name
 

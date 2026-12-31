@@ -14,7 +14,7 @@ sombreamento projetado suave para legibilidade sobre vidro ou video ao vivo.
 from __future__ import annotations
 
 import math
-from typing import Callable
+from typing import Callable, Optional
 
 from src.ui.glass import tokens as T
 from src.ui.qt_compat import QColor, QPainter, QPainterPath, QPen, QPointF, QRectF, Qt
@@ -40,6 +40,7 @@ def _render_shadowed(
     draw_geom: Callable[[QPainter, QRectF, QColor], None],
     *,
     shadow: bool = True,
+    color: Optional[QColor] = None,
 ) -> None:
     """Renderiza geometria vetorial com duas camadas suaves de sombra antes do traço principal."""
     if alpha <= 0.005:
@@ -65,7 +66,12 @@ def _render_shadowed(
         draw_geom(p, box, _shadow_color(alpha, 0.72))
         p.restore()
 
-    draw_geom(p, box, _white(alpha))
+    if color is not None:
+        fg = QColor(color)
+        fg.setAlphaF(max(0.0, min(1.0, fg.alphaF() * alpha)))
+    else:
+        fg = _white(alpha)
+    draw_geom(p, box, fg)
     p.restore()
 
 
@@ -247,6 +253,7 @@ def draw_speaker(
     alpha: float = 1.0,
     muted: bool = False,
     shadow: bool = True,
+    color: Optional[QColor] = None,
 ) -> None:
     """Alto-falante com ondas sonoras (e traco diagonal quando silenciado)."""
     _render_shadowed(
@@ -255,6 +262,7 @@ def draw_speaker(
         alpha,
         lambda qp, rc, col: _draw_speaker_geom(qp, rc, col, muted=muted),
         shadow=shadow,
+        color=color,
     )
 
 
@@ -417,6 +425,7 @@ def draw_gamepad(
     alpha: float = 1.0,
     active: bool = True,
     shadow: bool = True,
+    color: Optional[QColor] = None,
 ) -> None:
     """Controle / gamepad vetorial para ativar ou desativar controles remotos."""
     _render_shadowed(
@@ -425,6 +434,7 @@ def draw_gamepad(
         alpha,
         lambda qp, rc, col: _draw_gamepad_geom(qp, rc, col, active=active),
         shadow=shadow,
+        color=color,
     )
 
 
@@ -542,6 +552,7 @@ def draw_shield(
     alpha: float = 1.0,
     checked: bool = False,
     shadow: bool = True,
+    color: Optional[QColor] = None,
 ) -> None:
     """Escudo de seguranca / privilegio administrativo (UAC / Polkit / Firewall)."""
     _render_shadowed(
@@ -550,6 +561,7 @@ def draw_shield(
         alpha,
         lambda qp, rc, col: _draw_shield_geom(qp, rc, col, checked=checked),
         shadow=shadow,
+        color=color,
     )
 
 
@@ -578,3 +590,277 @@ def _draw_alert_geom(p: QPainter, box: QRectF, color: QColor) -> None:
 def draw_alert(p: QPainter, box: QRectF, alpha: float = 1.0, shadow: bool = True) -> None:
     """Triangulo de alerta vetorial."""
     _render_shadowed(p, box, alpha, _draw_alert_geom, shadow=shadow)
+
+
+def _draw_eye_geom(p: QPainter, box: QRectF, color: QColor, *, visible: bool) -> None:
+    size = min(box.width(), box.height())
+    cx, cy = box.center().x(), box.center().y()
+    hw = size * 0.42
+    hh = size * 0.28
+    stroke = max(1.4, size * 0.085)
+
+    pen = QPen(color, stroke)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    eye = QPainterPath()
+    eye.moveTo(cx - hw, cy)
+    eye.quadTo(cx, cy - hh * 1.45, cx + hw, cy)
+    eye.quadTo(cx, cy + hh * 1.45, cx - hw, cy)
+    p.drawPath(eye)
+
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawEllipse(QPointF(cx, cy), size * 0.13, size * 0.13)
+
+    if not visible:
+        slash = QPen(color, max(1.6, size * 0.095))
+        slash.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(slash)
+        p.drawLine(
+            QPointF(cx - size * 0.34, cy - size * 0.30),
+            QPointF(cx + size * 0.34, cy + size * 0.30),
+        )
+
+
+def draw_eye(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    visible: bool = True,
+    shadow: bool = True,
+    color: Optional[QColor] = None,
+) -> None:
+    """Olho vetorial para alternar Modo Visao Limpa (ocultar interface do cliente)."""
+    _render_shadowed(
+        p,
+        box,
+        alpha,
+        lambda qp, rc, col: _draw_eye_geom(qp, rc, col, visible=visible),
+        shadow=shadow,
+        color=color,
+    )
+
+
+def _draw_peers_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    left = box.center().x() - size * 0.5
+    top = box.center().y() - size * 0.5
+
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    # Usuario principal (esquerda-centro)
+    p.drawEllipse(QPointF(left + size * 0.38, top + size * 0.33), size * 0.15, size * 0.15)
+    body1 = QPainterPath()
+    body1.moveTo(left + size * 0.12, top + size * 0.80)
+    body1.quadTo(left + size * 0.14, top + size * 0.54, left + size * 0.38, top + size * 0.54)
+    body1.quadTo(left + size * 0.62, top + size * 0.54, left + size * 0.64, top + size * 0.80)
+    body1.closeSubpath()
+    p.drawPath(body1)
+
+    # Segundo par (direita, silhueta secundaria suave)
+    sec = QColor(color)
+    sec.setAlphaF(max(0.0, min(1.0, sec.alphaF() * 0.72)))
+    p.setBrush(sec)
+    p.drawEllipse(QPointF(left + size * 0.69, top + size * 0.38), size * 0.12, size * 0.12)
+    body2 = QPainterPath()
+    body2.moveTo(left + size * 0.58, top + size * 0.78)
+    body2.quadTo(left + size * 0.60, top + size * 0.58, left + size * 0.72, top + size * 0.58)
+    body2.quadTo(left + size * 0.88, top + size * 0.58, left + size * 0.90, top + size * 0.78)
+    body2.closeSubpath()
+    p.drawPath(body2)
+
+
+def draw_peers(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Icone vetorial de pares / usuarios conectados."""
+    _render_shadowed(p, box, alpha, _draw_peers_geom, shadow=shadow, color=color)
+
+
+def _draw_keyboard_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    cx, cy = box.center().x(), box.center().y()
+    w, h = size * 0.86, size * 0.56
+    rect = QRectF(cx - w / 2, cy - h / 2, w, h)
+    stroke = max(1.2, size * 0.085)
+
+    pen = QPen(color, stroke)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(rect, size * 0.10, size * 0.10)
+
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    key_w = size * 0.10
+    key_h = size * 0.085
+    for row_frac in (0.32, 0.54):
+        ry = rect.top() + rect.height() * row_frac - key_h / 2
+        for col_frac in (0.18, 0.36, 0.54, 0.72):
+            rx = rect.left() + rect.width() * col_frac
+            p.drawRoundedRect(QRectF(rx, ry, key_w, key_h), 0.8, 0.8)
+    # Barra de espaco
+    sp_w = rect.width() * 0.44
+    p.drawRoundedRect(
+        QRectF(cx - sp_w / 2, rect.bottom() - rect.height() * 0.25, sp_w, key_h),
+        0.9,
+        0.9,
+    )
+
+
+def draw_keyboard(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Icone vetorial de teclado compacto."""
+    _render_shadowed(p, box, alpha, _draw_keyboard_geom, shadow=shadow, color=color)
+
+
+def _draw_mouse_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    cx, cy = box.center().x(), box.center().y()
+    w, h = size * 0.56, size * 0.80
+    rect = QRectF(cx - w / 2, cy - h / 2, w, h)
+    stroke = max(1.2, size * 0.085)
+
+    pen = QPen(color, stroke)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(rect, w * 0.48, w * 0.48)
+    # Roda de rolagem
+    p.drawLine(
+        QPointF(cx, rect.top() + h * 0.19),
+        QPointF(cx, rect.top() + h * 0.39),
+    )
+
+
+def draw_mouse(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Icone vetorial de mouse compacto."""
+    _render_shadowed(p, box, alpha, _draw_mouse_geom, shadow=shadow, color=color)
+
+
+def _draw_clipboard_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    cx, cy = box.center().x(), box.center().y()
+    w, h = size * 0.62, size * 0.76
+    rect = QRectF(cx - w / 2, cy - h / 2 + size * 0.05, w, h)
+    stroke = max(1.2, size * 0.085)
+
+    pen = QPen(color, stroke)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(rect, size * 0.08, size * 0.08)
+
+    clip_w = w * 0.48
+    clip_h = size * 0.14
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawRoundedRect(QRectF(cx - clip_w / 2, rect.top() - clip_h * 0.45, clip_w, clip_h), 1.5, 1.5)
+
+
+def draw_clipboard(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Icone vetorial de area de transferencia (clipboard)."""
+    _render_shadowed(p, box, alpha, _draw_clipboard_geom, shadow=shadow, color=color)
+
+
+def _draw_files_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    left = box.center().x() - size * 0.42
+    top = box.center().y() - size * 0.30
+    w, h = size * 0.84, size * 0.62
+    stroke = max(1.2, size * 0.085)
+
+    path = QPainterPath()
+    path.moveTo(left, top + size * 0.08)
+    path.lineTo(left + w * 0.36, top + size * 0.08)
+    path.lineTo(left + w * 0.46, top + size * 0.20)
+    path.lineTo(left + w, top + size * 0.20)
+    path.lineTo(left + w, top + h)
+    path.lineTo(left, top + h)
+    path.closeSubpath()
+
+    pen = QPen(color, stroke)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+
+
+def draw_files(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Icone vetorial de pasta / envio de arquivos P2P."""
+    _render_shadowed(p, box, alpha, _draw_files_geom, shadow=shadow, color=color)
+
+
+def _draw_lock_revoke_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    cx, cy = box.center().x(), box.center().y()
+    rad = size * 0.36
+    stroke = max(1.4, size * 0.11)
+    pen = QPen(color, stroke)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(cx, cy), rad, rad)
+    d = rad * 0.68
+    p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+
+
+def draw_lock_revoke(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Icone discreto de revogacao imediata de controle remoto."""
+    _render_shadowed(p, box, alpha, _draw_lock_revoke_geom, shadow=shadow, color=color)
+
+
+def _draw_stop_square_geom(p: QPainter, box: QRectF, color: QColor) -> None:
+    size = min(box.width(), box.height())
+    cx, cy = box.center().x(), box.center().y()
+    s = size * 0.48
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawRoundedRect(QRectF(cx - s / 2, cy - s / 2, s, s), size * 0.10, size * 0.10)
+
+
+def draw_stop_square(
+    p: QPainter,
+    box: QRectF,
+    alpha: float = 1.0,
+    shadow: bool = False,
+    color: Optional[QColor] = None,
+) -> None:
+    """Quadrado arredondado discreto para encerrar transmissao."""
+    _render_shadowed(p, box, alpha, _draw_stop_square_geom, shadow=shadow, color=color)

@@ -247,6 +247,10 @@ class DavMainWindow(QMainWindow):
             module_registry=self.kernel,
         )
 
+        self._active_route_mode: str = ""
+        self._clean_view_enabled: bool = False
+        self._hud_visible_before_clean_view: bool = True
+
         self._conn_hint_timer = QTimer(self)
         self._conn_hint_timer.setSingleShot(True)
         self._conn_hint_timer.timeout.connect(self._on_conn_wait_timeout)
@@ -442,6 +446,7 @@ class DavMainWindow(QMainWindow):
         self.video_canvas.first_frame_received.connect(self._on_first_video_frame)
         self.video_canvas.remote_input_event.connect(self._on_canvas_remote_input)
         self.video_canvas.files_dropped.connect(self._on_files_dropped)
+        self.video_canvas.clean_view_toggle_requested.connect(self._toggle_clean_view)
         self.stage_stack.addWidget(self.video_canvas)
 
         self.page_sender = SenderHomePage(self.stage_stack)
@@ -470,6 +475,8 @@ class DavMainWindow(QMainWindow):
         self.settings_sheet.send_toggled.connect(self._toggle_sender)
         self.settings_sheet.hud_toggled.connect(self._on_hud_toggled)
         self.settings_sheet.hud_mode_changed.connect(self._on_hud_mode_changed)
+        self.settings_sheet.clean_view_toggled.connect(self._set_clean_view)
+        self.settings_sheet.hide_local_cursor_toggled.connect(self.video_canvas.set_hide_local_cursor)
         self.settings_sheet.audio_rx_toggled.connect(self._on_audio_rx_toggled)
         self.settings_sheet.audio_tx_toggled.connect(self._on_audio_tx_toggled)
         self.settings_sheet.fullscreen_requested.connect(self._toggle_fullscreen)
@@ -525,10 +532,11 @@ class DavMainWindow(QMainWindow):
         self.view_troubleshoot.export_logs_requested.connect(self._export_diagnostic_bundle)
         self.view_troubleshoot.check_update_requested.connect(self._manual_check_updates)
 
-        # Controles flutuantes no canto inferior direito (Controle Remoto, Controles/Gamepads, Audio & Tela Cheia)
+        # Controles flutuantes no canto inferior direito (Controle Remoto, Controles/Gamepads, Visao Limpa, Audio & Tela Cheia)
         self.overlay_controls = VideoOverlayControls(self.central_host)
         self.overlay_controls.remote_toggled.connect(self._on_overlay_remote_clicked)
         self.overlay_controls.gamepad_toggled.connect(self._on_overlay_gamepad_clicked)
+        self.overlay_controls.clean_view_toggled.connect(self._toggle_clean_view)
         self.overlay_controls.audio_toggled.connect(self._on_overlay_audio_clicked)
         self.overlay_controls.fullscreen_toggled.connect(self._toggle_fullscreen)
         self.overlay_controls.hide()
@@ -547,6 +555,8 @@ class DavMainWindow(QMainWindow):
             self.shortcut_diag.activated.connect(self._export_diagnostic_bundle)
             self.shortcut_panic = QShortcut(QKeySequence("Ctrl+Alt+Shift+Esc"), self)
             self.shortcut_panic.activated.connect(self._on_panic_revoke_remote)
+            self.shortcut_clean_view = QShortcut(QKeySequence("Ctrl+Alt+H"), self)
+            self.shortcut_clean_view.activated.connect(self._toggle_clean_view)
         except Exception:
             pass
 
@@ -621,6 +631,11 @@ class DavMainWindow(QMainWindow):
         self.overlay_controls.set_ui_scale(scale)
         self.overlay_controls.reposition()
 
+        if self._clean_view_enabled and self.stage_stack.currentIndex() == self.PAGE_VIDEO and self.mode == "viewer":
+            self.overlay_controls.hide()
+            self.nav_pill.hide()
+            return
+
         self.overlay_controls.raise_()
         if self.active_sheet == "settings":
             self.settings_sheet.raise_()
@@ -630,8 +645,65 @@ class DavMainWindow(QMainWindow):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "overlay_controls"):
+        ev_type = event.type()
+        if ev_type == QEvent.Type.WindowStateChange and hasattr(self, "overlay_controls"):
             self.overlay_controls.set_fullscreen(self.isFullScreen())
+        if ev_type in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange) and hasattr(self, "video_canvas"):
+            self.video_canvas.sync_local_cursor()
+
+    def _toggle_clean_view(self):
+        self._set_clean_view(not self._clean_view_enabled)
+
+    def _set_clean_view(self, enabled: bool):
+        want = bool(enabled)
+        is_viewer_live = (
+            self.mode == "viewer"
+            and self.is_receiving
+            and (not self._waiting_first_frame)
+            and self.stage_stack.currentIndex() == self.PAGE_VIDEO
+        )
+        if want and not is_viewer_live:
+            self._clean_view_enabled = False
+            self.settings_sheet.chk_clean_view.blockSignals(True)
+            self.settings_sheet.chk_clean_view.setChecked(False)
+            self.settings_sheet.chk_clean_view.blockSignals(False)
+            if hasattr(self, "overlay_controls"):
+                self.overlay_controls.set_clean_view_active(False)
+            return
+
+        if want == self._clean_view_enabled:
+            return
+
+        if want:
+            self._hud_visible_before_clean_view = bool(self.settings_sheet.chk_hud.isChecked())
+            self._clean_view_enabled = True
+            self._close_sheets()
+            self.video_canvas.show_hud = False
+            self.nav_pill.hide()
+            self.overlay_controls.hide()
+            self.overlay_controls.set_clean_view_active(True)
+            self.settings_sheet.chk_clean_view.blockSignals(True)
+            self.settings_sheet.chk_clean_view.setChecked(True)
+            self.settings_sheet.chk_clean_view.blockSignals(False)
+            self.video_canvas.show_transient_hint(
+                "Visao Limpa ativa · Ctrl+Alt+H para restaurar interface",
+                duration_ms=1800,
+            )
+            self.video_canvas.setFocus()
+            self.video_canvas.sync_local_cursor()
+        else:
+            self._clean_view_enabled = False
+            self.video_canvas.show_hud = bool(self._hud_visible_before_clean_view)
+            self.video_canvas.show_transient_hint("", duration_ms=0)
+            self.overlay_controls.set_clean_view_active(False)
+            self.settings_sheet.chk_clean_view.blockSignals(True)
+            self.settings_sheet.chk_clean_view.setChecked(False)
+            self.settings_sheet.chk_clean_view.blockSignals(False)
+            self.nav_pill.show()
+            self._sync_overlay_controls_state()
+            self.nav_pill.raise_()
+            self.video_canvas.update()
+            self.video_canvas.sync_local_cursor()
 
     def _toggle_fullscreen(self):
         self.video_canvas.toggle_fullscreen()
@@ -659,6 +731,8 @@ class DavMainWindow(QMainWindow):
             self.video_canvas.host_allows_input,
         )
         self.overlay_controls.set_gamepad_visible(is_viewer_live or is_sender_live)
+        self.overlay_controls.set_clean_view_visible(is_viewer_live)
+        self.overlay_controls.set_clean_view_active(self._clean_view_enabled)
         if is_sender_live:
             self.overlay_controls.set_gamepad_state(
                 self.settings_sheet.chk_allow_gamepad.isChecked(),
@@ -674,6 +748,12 @@ class DavMainWindow(QMainWindow):
             )
         self.overlay_controls.set_audio_muted(muted)
         self.overlay_controls.set_fullscreen(self.isFullScreen())
+        if self._clean_view_enabled and is_viewer_live:
+            self.overlay_controls.hide()
+            self.nav_pill.hide()
+            return
+        if not self.nav_pill.isVisible():
+            self.nav_pill.show()
         self.overlay_controls.setVisible(show_overlay)
         if show_overlay:
             self.overlay_controls.reposition()
@@ -710,6 +790,7 @@ class DavMainWindow(QMainWindow):
 
             self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_ALL))
         self._sync_overlay_controls_state()
+        self.video_canvas.sync_local_cursor()
         self.video_canvas.update()
         state_lbl = "ATIVADO" if turning_on else "PAUSADO"
         self._append_log("INFO", f"Controle remoto de teclado e mouse {state_lbl}.")
@@ -827,6 +908,8 @@ class DavMainWindow(QMainWindow):
                 perms=perms,
                 audio_enabled=self.settings_sheet.chk_audio_tx.isChecked(),
                 peer_label=self._approved_peer_label,
+                route_mode=self._active_route_mode,
+                unattended=self._unattended_session_active,
             )
             if not headless_mode:
                 self.host_banner.show()
@@ -1145,6 +1228,7 @@ class DavMainWindow(QMainWindow):
         self._unattended_wake_timeout_timer.stop()
         self._sender_session_epoch += 1
         self._active_peer_endpoint = None
+        self._active_route_mode = ""
         if self._active_p2p_client:
             self._active_p2p_client.stop()
             self._active_p2p_client = None
@@ -1598,6 +1682,7 @@ class DavMainWindow(QMainWindow):
 
             self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_MOUSE))
         self._sync_overlay_controls_state()
+        self.video_canvas.sync_local_cursor()
         self.video_canvas.update()
         self._append_log("INFO", f"[Atalho Espectador] Envio de mouse remoto {'ATIVADO' if new_state else 'PAUSADO'}.")
 
@@ -1776,6 +1861,7 @@ class DavMainWindow(QMainWindow):
                 self._append_log("WARN", "[Controles] O Transmissor desativou controles / gamepads remotos.")
             self.view_workspace.update_peer_permissions(perms)
             self._sync_overlay_controls_state()
+            self.video_canvas.sync_local_cursor()
             self.video_canvas.update()
 
     @Slot(list)
@@ -1900,6 +1986,8 @@ class DavMainWindow(QMainWindow):
     def _set_mode(self, mode: str):
         self.mode = mode
         if mode == "sender":
+            if self._clean_view_enabled:
+                self._set_clean_view(False)
             self.stage_stack.setCurrentIndex(self.PAGE_SENDER)
             self.nav_pill.set_swap_tooltip(
                 "Encerre a transmissão antes de alternar de modo"
@@ -1974,14 +2062,17 @@ class DavMainWindow(QMainWindow):
             self.stats_sheet.setFocus()
         self.nav_pill.set_active(which)
         self.nav_pill.raise_()
+        self.video_canvas.set_overlay_blocking_cursor(True)
 
     def _close_sheets(self):
         self.active_sheet = None
         self.settings_sheet.hide()
         self.stats_sheet.hide()
         self.nav_pill.set_active(None)
+        self.video_canvas.set_overlay_blocking_cursor(False)
         if self.mode == "viewer" and self.is_receiving and not self._waiting_first_frame:
             self.video_canvas.setFocus()
+            self.video_canvas.sync_local_cursor()
 
     # ------------------------------------------------------------------------
     # ACOES DA TELA FOCAL DE ESPECTADOR & TRANSMISSOR
@@ -2222,6 +2313,8 @@ class DavMainWindow(QMainWindow):
     # ------------------------------------------------------------------------
     def _fail_receiver(self, message: str):
         self._conn_hint_timer.stop()
+        if self._clean_view_enabled:
+            self._set_clean_view(False)
         if hasattr(self, "host_banner") and self.host_banner:
             self.host_banner.close()
         if hasattr(self, "audio_player") and self.audio_player:
@@ -2237,6 +2330,8 @@ class DavMainWindow(QMainWindow):
     def _toggle_receiver(self):
         if self.is_receiving:
             self._conn_hint_timer.stop()
+            if self._clean_view_enabled:
+                self._set_clean_view(False)
             self.audio_player.stop()
             self.engine.stop()
             self.is_receiving = False
@@ -2657,6 +2752,11 @@ class DavMainWindow(QMainWindow):
             if (is_unattended and unattended_secret is not None)
             else None
         )
+        fidelity_profile = (
+            str(self.settings_sheet.cmb_fidelity.currentData() or "auto")
+            if hasattr(self.settings_sheet, "cmb_fidelity")
+            else "auto"
+        )
         success = self.engine.start_sender(
             target_ip,
             target_port,
@@ -2682,6 +2782,7 @@ class DavMainWindow(QMainWindow):
             initial_packet=initial_packet,
             initial_addr=initial_addr,
             inherited_endpoint_info=inherited_endpoint_info,
+            fidelity_profile=fidelity_profile,
         )
         if not success:
             err = f"Falha ao iniciar o Transmissor ({target_ip}:{target_port})."
@@ -2692,6 +2793,7 @@ class DavMainWindow(QMainWindow):
         self._sender_session_epoch += 1
         session_epoch = self._sender_session_epoch
         self._active_peer_endpoint = None
+        self._active_route_mode = ""
         self.is_sending = True
         self._unattended_session_active = is_unattended
         self._last_tx_log_time = 0.0
@@ -2886,12 +2988,14 @@ class DavMainWindow(QMainWindow):
         # Preserva txt_send_ip e spn_send_port intactos para que reinicios futuros em Modo PIN
         # continuem executando descoberta STUN e registro limpo na porta padrao.
         self._active_peer_endpoint = (ip, int(port))
+        self._active_route_mode = str(mode_tag or "")
         res_txt = self.settings_sheet.cmb_res.currentText().split()[0]
         fps_txt = self.settings_sheet.cmb_fps.currentText().split()[0]
         ep_disp = format_endpoint_display(ip, int(port))
         details = f"{res_txt} @ {fps_txt} [{mode_tag} -> {ep_disp}]"
         self.settings_sheet.set_sending_state(True, details)
         self.page_sender.set_sending_state(True, f"Transmitindo -> {ep_disp}")
+        self._sync_host_banner()
 
     @Slot(float, float, float, int, int)
     def _on_telemetry_updated(self, fps: float, mbps: float, lat: float, pkts: int, frames: int):

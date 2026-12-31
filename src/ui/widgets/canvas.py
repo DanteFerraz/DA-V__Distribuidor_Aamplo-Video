@@ -12,7 +12,7 @@ from collections import deque
 from typing import Optional, Tuple
 
 from src.ui.qt_compat import (
-    QWidget, QPainter, QImage, QColor, QFont, QRect,
+    QWidget, QPainter, QImage, QColor, QCursor, QFont, QFontMetrics, QRect,
     QBrush, QPen, QLinearGradient, Qt, QTimer, Signal
 )
 from src.ui.theme import Theme
@@ -38,6 +38,7 @@ class VideoCanvasWidget(QWidget):
     first_frame_received = Signal()
     remote_input_event = Signal(object)
     files_dropped = Signal(list)
+    clean_view_toggle_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -59,6 +60,16 @@ class VideoCanvasWidget(QWidget):
         self.host_allows_gamepad = False
         self.host_allows_files = False
         self.relative_mouse_mode = False
+        self.hide_local_cursor_when_interactive = True
+        self._overlay_blocking_cursor = False
+        self._local_cursor_hidden = False
+        self._pointer_inside_video = False
+        self._last_pointer_widget_pos: Optional[Tuple[float, float]] = None
+        self._last_smooth_transform = False
+        self._clean_view_toast_text = ""
+        self._clean_view_toast_timer = QTimer(self)
+        self._clean_view_toast_timer.setSingleShot(True)
+        self._clean_view_toast_timer.timeout.connect(self._clear_transient_hint)
         self._kb_translator = ClientKeyboardTranslator()
         self._last_input_ts_us = 0
 
@@ -123,8 +134,12 @@ class VideoCanvasWidget(QWidget):
     def clear_display(self):
         """Resets canvas state upon disconnection."""
         self._move_timer.stop()
+        self._clean_view_toast_timer.stop()
+        self._clean_view_toast_text = ""
         self._pending_move = None
         self._last_cursor_pos = None
+        self._pointer_inside_video = False
+        self._last_pointer_widget_pos = None
         self._kb_translator.reset()
         self.current_image = None
         self.is_connected = False
@@ -133,7 +148,96 @@ class VideoCanvasWidget(QWidget):
         self.fps = 0.0
         self.bitrate_mbps = 0.0
         self.latency_ms = 0.0
+        self.sync_local_cursor()
         self.update()
+
+    def _clear_transient_hint(self) -> None:
+        if self._clean_view_toast_text:
+            self._clean_view_toast_text = ""
+            self.update()
+
+    def show_transient_hint(self, text: str, duration_ms: int = 1800) -> None:
+        """Exibe um aviso discreto temporario sobre o video (ex.: ativacao da Visao Limpa)."""
+        self._clean_view_toast_text = str(text or "")
+        self._clean_view_toast_timer.stop()
+        if self._clean_view_toast_text and duration_ms > 0:
+            self._clean_view_toast_timer.start(int(duration_ms))
+        self.update()
+
+    def set_hide_local_cursor(self, enabled: bool) -> None:
+        self.hide_local_cursor_when_interactive = bool(enabled)
+        self.sync_local_cursor()
+
+    def set_overlay_blocking_cursor(self, blocked: bool) -> None:
+        self._overlay_blocking_cursor = bool(blocked)
+        self.sync_local_cursor()
+
+    @property
+    def is_local_cursor_hidden(self) -> bool:
+        return self._local_cursor_hidden
+
+    def sync_local_cursor(self, pointer_pos: Optional[Tuple[float, float]] = None) -> bool:
+        """
+        Oculta o cursor local do cliente (BlankCursor) apenas quando o viewport estiver
+        em foco com controle remoto de mouse ativo e o ponteiro sobre o retangulo do video.
+        Restaura imediatamente fora do video, sobre controles da UI, folhas abertas ou sem foco.
+        """
+        if pointer_pos is not None:
+            self._last_pointer_widget_pos = (float(pointer_pos[0]), float(pointer_pos[1]))
+            vr = self.video_target_rect()
+            self._pointer_inside_video = vr.contains(
+                int(round(pointer_pos[0])),
+                int(round(pointer_pos[1])),
+            )
+        elif self._last_pointer_widget_pos is not None:
+            vr = self.video_target_rect()
+            self._pointer_inside_video = vr.contains(
+                int(round(self._last_pointer_widget_pos[0])),
+                int(round(self._last_pointer_widget_pos[1])),
+            )
+        elif self.underMouse():
+            try:
+                local_pt = self.mapFromGlobal(QCursor.pos())
+                self._pointer_inside_video = self.video_target_rect().contains(local_pt)
+            except Exception:
+                self._pointer_inside_video = True
+
+        win = self.window()
+        win_active = bool(win is not None and win.isActiveWindow())
+        should_hide = bool(
+            self.hide_local_cursor_when_interactive
+            and self.is_mouse_interactive_active
+            and self.hasFocus()
+            and win_active
+            and (not self._overlay_blocking_cursor)
+            and (self._pointer_inside_video or self.relative_mouse_mode)
+        )
+        if should_hide:
+            if not self._local_cursor_hidden:
+                self.setCursor(Qt.CursorShape.BlankCursor)
+                self._local_cursor_hidden = True
+        else:
+            if self._local_cursor_hidden:
+                self.unsetCursor()
+                self._local_cursor_hidden = False
+        return self._local_cursor_hidden
+
+    def _effective_dpr(self) -> float:
+        try:
+            return max(1.0, float(self.devicePixelRatioF()))
+        except Exception:
+            return 1.0
+
+    def _is_physical_1to1(self, target_rect: QRect) -> bool:
+        if self.current_image is None or self.current_image.isNull():
+            return False
+        iw, ih = self.current_image.width(), self.current_image.height()
+        if iw <= 0 or ih <= 0:
+            return False
+        dpr = self._effective_dpr()
+        phys_w = int(round(target_rect.width() * dpr))
+        phys_h = int(round(target_rect.height() * dpr))
+        return abs(phys_w - iw) <= 1 and abs(phys_h - ih) <= 1
 
     @property
     def host_allows_input(self) -> bool:
@@ -168,7 +272,7 @@ class VideoCanvasWidget(QWidget):
         return bool(self.is_keyboard_interactive_active or self.is_mouse_interactive_active)
 
     def video_target_rect(self) -> QRect:
-        """Retorna o retangulo exato onde o video esta desenhado dentro do widget."""
+        """Retorna o retangulo exato onde o video esta desenhado dentro do widget (HiDPI-aware)."""
         cw, ch = max(1, self.width()), max(1, self.height())
         if self.current_image is None or self.current_image.isNull():
             return QRect(0, 0, cw, ch)
@@ -178,9 +282,12 @@ class VideoCanvasWidget(QWidget):
         if self.scale_mode == "stretch":
             return QRect(0, 0, cw, ch)
         if self.scale_mode == "native":
-            return QRect((cw - iw) // 2, (ch - ih) // 2, iw, ih)
+            dpr = self._effective_dpr()
+            tw = max(1, int(round(iw / dpr)))
+            th = max(1, int(round(ih / dpr)))
+            return QRect((cw - tw) // 2, (ch - th) // 2, tw, th)
         scale = min(cw / iw, ch / ih)
-        tw, th = max(1, int(iw * scale)), max(1, int(ih * scale))
+        tw, th = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
         return QRect((cw - tw) // 2, (ch - th) // 2, tw, th)
 
     def map_widget_pos_to_norm(self, wx: float, wy: float) -> Optional[Tuple[int, int]]:
@@ -323,12 +430,31 @@ class VideoCanvasWidget(QWidget):
             return path
         return None
 
+    def enterEvent(self, event):
+        pos = event.position() if hasattr(event, "position") else None
+        if pos is not None:
+            self.sync_local_cursor((float(pos.x()), float(pos.y())))
+        else:
+            self.sync_local_cursor()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._pointer_inside_video = False
+        self._last_pointer_widget_pos = None
+        self.sync_local_cursor()
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.sync_local_cursor()
+
     def mouseMoveEvent(self, event):
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        wx, wy = float(pos.x()), float(pos.y())
+        self.sync_local_cursor((wx, wy))
         if not self.is_mouse_interactive_active:
             super().mouseMoveEvent(event)
             return
-        pos = event.position() if hasattr(event, "position") else event.pos()
-        wx, wy = float(pos.x()), float(pos.y())
         b_mask = self._extract_buttons_mask(event.buttons())
         m_mask = self._extract_modifiers_mask(event.modifiers())
 
@@ -361,13 +487,14 @@ class VideoCanvasWidget(QWidget):
 
     def mousePressEvent(self, event):
         self.setFocus()
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        self.sync_local_cursor((float(pos.x()), float(pos.y())))
         if not self.is_mouse_interactive_active:
             super().mousePressEvent(event)
             return
         single_btn = self._extract_single_button(event.button())
         if single_btn == 0:
             return
-        pos = event.position() if hasattr(event, "position") else event.pos()
         mapped = self.map_widget_pos_to_norm(float(pos.x()), float(pos.y()))
         if mapped is None and not self.relative_mouse_mode:
             return
@@ -453,6 +580,10 @@ class VideoCanvasWidget(QWidget):
             self.toggle_fullscreen()
             event.accept()
             return
+        if ctrl_alt and key == Qt.Key.Key_H:
+            self.clean_view_toggle_requested.emit()
+            event.accept()
+            return
 
         if self.is_keyboard_interactive_active:
             m_mask = self._extract_modifiers_mask(mods)
@@ -520,6 +651,7 @@ class VideoCanvasWidget(QWidget):
         if self.is_connected and self.host_allows_input:
             self._emit_input(InputEventPacket(ev_type=EvType.RELEASE_ALL))
         super().focusOutEvent(event)
+        self.sync_local_cursor()
 
     def dragEnterEvent(self, event):
         if self.is_connected and self.host_allows_files and event.mimeData().hasUrls():
@@ -543,27 +675,18 @@ class VideoCanvasWidget(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
 
         # 1. Background
         painter.fillRect(self.rect(), QColor(Theme.SYS["bg_canvas"]))
 
-        # 2. Video Frame (Suporte a Fit, Stretch e Native 1:1)
+        # 2. Video Frame (1:1 fisico exato sem blur; SmoothPixmapTransform apenas quando escalar)
         if self.current_image and not self.current_image.isNull():
-            cw, ch = self.width(), self.height()
-            iw, ih = self.current_image.width(), self.current_image.height()
-            if iw > 0 and ih > 0:
-                if self.scale_mode == "stretch":
-                    tx, ty, tw, th = 0, 0, cw, ch
-                elif self.scale_mode == "native":
-                    tw, th = iw, ih
-                    tx, ty = (cw - tw) // 2, (ch - th) // 2
-                else:  # "fit" (Padrão: Preserva proporção)
-                    scale = min(cw / iw, ch / ih)
-                    tw, th = int(iw * scale), int(ih * scale)
-                    tx, ty = (cw - tw) // 2, (ch - th) // 2
-
-                painter.drawImage(QRect(tx, ty, tw, th), self.current_image)
+            vr = self.video_target_rect()
+            if vr.width() > 0 and vr.height() > 0:
+                use_smooth = not self._is_physical_1to1(vr)
+                self._last_smooth_transform = use_smooth
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, use_smooth)
+                painter.drawImage(vr, self.current_image)
         else:
             # Placeholder State
             painter.setPen(QColor(Theme.SYS["text_muted"]))
@@ -582,6 +705,25 @@ class VideoCanvasWidget(QWidget):
                 self._draw_hud(painter)
             elif self.hud_mode == "pill":
                 self._draw_hud_pill(painter)
+
+        # 4. Aviso transitorio discreto (ex.: ativacao do Modo Visao Limpa)
+        if self._clean_view_toast_text:
+            self._draw_transient_hint(painter, self._clean_view_toast_text)
+
+    def _draw_transient_hint(self, painter: QPainter, text: str) -> None:
+        font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        tw = fm.horizontalAdvance(text) + 28
+        th = 28
+        rx = max(12, (self.width() - tw) // 2)
+        rect = QRect(rx, 18, min(self.width() - 24, tw), th)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QBrush(QColor(8, 52, 70, 212)))
+        painter.setPen(QPen(QColor(255, 255, 255, 180), 1.25))
+        painter.drawRoundedRect(rect, th / 2, th / 2)
+        painter.setPen(QColor("#e2f7f5"))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_hud_pill(self, painter: QPainter):
         """Desenha a pílula minimalista no canto superior direito."""

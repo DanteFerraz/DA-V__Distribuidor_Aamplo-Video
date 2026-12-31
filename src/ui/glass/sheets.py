@@ -158,6 +158,8 @@ class SettingsSheet(BaseOverlaySheet):
     send_toggled = Signal()
     hud_toggled = Signal(bool)
     hud_mode_changed = Signal(str)
+    clean_view_toggled = Signal(bool)
+    hide_local_cursor_toggled = Signal(bool)
     audio_rx_toggled = Signal(bool)
     audio_tx_toggled = Signal(bool)
     fullscreen_requested = Signal()
@@ -270,6 +272,20 @@ class SettingsSheet(BaseOverlaySheet):
         self.chk_audio_rx.toggled.connect(self.audio_rx_toggled.emit)
         disp_lay.addWidget(self.chk_audio_rx)
 
+        self.chk_hide_local_cursor = QCheckBox(
+            "Ocultar cursor local do cliente no modo interativo (evita cursor duplicado)"
+        )
+        self.chk_hide_local_cursor.setChecked(True)
+        self.chk_hide_local_cursor.toggled.connect(self.hide_local_cursor_toggled.emit)
+        disp_lay.addWidget(self.chk_hide_local_cursor)
+
+        self.chk_clean_view = QCheckBox(
+            "Modo Visão Limpa — ocultar toda a interface sobre o vídeo (Ctrl+Alt+H)"
+        )
+        self.chk_clean_view.setChecked(False)
+        self.chk_clean_view.toggled.connect(self.clean_view_toggled.emit)
+        disp_lay.addWidget(self.chk_clean_view)
+
         act_grid = QGridLayout()
         act_grid.setSpacing(8)
         act_grid.setColumnStretch(0, 1)
@@ -293,8 +309,8 @@ class SettingsSheet(BaseOverlaySheet):
         disp_lay.addLayout(act_grid)
 
         lbl_shortcuts = QLabel(
-            "Atalhos na transmissão ao vivo: F11 Tela cheia · F2 / H Alternar HUD · "
-            "F3 / M Proporção · F12 Capturar quadro · Esc Sair da tela cheia"
+            "Atalhos na transmissão ao vivo: F11 / Ctrl+Alt+F Tela cheia · Ctrl+Alt+H Modo Visão Limpa · "
+            "F2 / H Alternar HUD · F3 / M Proporção 1:1 · F12 Capturar quadro · Esc Sair da tela cheia"
         )
         lbl_shortcuts.setWordWrap(True)
         lbl_shortcuts.setStyleSheet(f"color: {T.SHEET_TEXT_DIM};")
@@ -387,10 +403,17 @@ class SettingsSheet(BaseOverlaySheet):
         self.txt_send_pin = QLineEdit(self._initial_pin)
         grid.addWidget(_compact_field(self.txt_send_pin), 3, 3)
 
+        grid.addWidget(QLabel("Fidelidade de Cor / Croma:"), 4, 0)
+        self.cmb_fidelity = QComboBox()
+        self.cmb_fidelity.addItem("Automático (4:4:4 >= 10 Mbps · 4:2:0 BT.709 abaixo)", "auto")
+        self.cmb_fidelity.addItem("Fidelidade 1:1 (Croma 4:4:4 BT.709)", "fidelity_444")
+        self.cmb_fidelity.addItem("Leve / Estável (Croma 4:2:0 BT.709)", "balanced_420")
+        grid.addWidget(_compact_field(self.cmb_fidelity), 4, 1, 1, 3)
+
         self.chk_audio_tx = QCheckBox("Transmitir áudio do computador (WASAPI / PipeWire · Opus 48 kHz)")
         self.chk_audio_tx.setChecked(True)
         self.chk_audio_tx.toggled.connect(self.audio_tx_toggled.emit)
-        grid.addWidget(self.chk_audio_tx, 4, 0, 1, 4)
+        grid.addWidget(self.chk_audio_tx, 5, 0, 1, 4)
 
         lay.addWidget(opts_group)
 
