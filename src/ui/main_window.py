@@ -29,6 +29,7 @@ from src.dav.kernel.contracts import (
     EVENT_CLIENT_KEYBOARD_PROFILE,
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
+    EVENT_HOST_CURSOR_STATE,
     EVENT_PEER_APPROVAL_REQUEST,
     EVENT_PEER_DISCONNECTED,
     EVENT_PEER_ROSTER_CHANGED,
@@ -155,6 +156,7 @@ class DavMainWindow(QMainWindow):
     peer_roster_signal = Signal(list)
     presence_wake_signal = Signal(dict)
     presence_peer_bye_signal = Signal(dict)
+    host_cursor_state_signal = Signal(bool)
 
     def __init__(
         self,
@@ -307,6 +309,7 @@ class DavMainWindow(QMainWindow):
         self.peer_roster_signal.connect(self._on_peer_roster_event)
         self.presence_wake_signal.connect(self._on_presence_wake_requested)
         self.presence_peer_bye_signal.connect(self._on_presence_peer_bye)
+        self.host_cursor_state_signal.connect(self._on_host_cursor_state_event)
         self.tupa_checker.start(lambda snap: self.tupa_metrics_signal.emit(snap))
 
         self.engine.bus.subscribe(EVENT_REMOTE_PERM_CHANGED, lambda p: self.remote_perms_signal.emit(dict(p or {})))
@@ -334,6 +337,10 @@ class DavMainWindow(QMainWindow):
         self.engine.bus.subscribe(
             EVENT_PEER_ROSTER_CHANGED,
             lambda roster: self.peer_roster_signal.emit(list(roster or [])),
+        )
+        self.engine.bus.subscribe(
+            EVENT_HOST_CURSOR_STATE,
+            lambda locked: self.host_cursor_state_signal.emit(bool(locked)),
         )
 
         self._init_ui()
@@ -477,6 +484,7 @@ class DavMainWindow(QMainWindow):
         self.settings_sheet.hud_mode_changed.connect(self._on_hud_mode_changed)
         self.settings_sheet.clean_view_toggled.connect(self._set_clean_view)
         self.settings_sheet.hide_local_cursor_toggled.connect(self.video_canvas.set_hide_local_cursor)
+        self.settings_sheet.auto_fps_mouse_toggled.connect(self.video_canvas.set_auto_fps_mouse)
         self.settings_sheet.audio_rx_toggled.connect(self._on_audio_rx_toggled)
         self.settings_sheet.audio_tx_toggled.connect(self._on_audio_tx_toggled)
         self.settings_sheet.fullscreen_requested.connect(self._toggle_fullscreen)
@@ -610,6 +618,27 @@ class DavMainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._sync_layout_geometry()
+        if hasattr(self, "video_canvas"):
+            self.video_canvas.sync_pointer_lock()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, "video_canvas") and self.video_canvas.is_pointer_lock_active:
+            self.video_canvas.sync_pointer_lock()
+
+    def nativeEvent(self, eventType, message):
+        if (
+            sys.platform == "win32"
+            and hasattr(self, "video_canvas")
+            and self.video_canvas.is_pointer_lock_active
+        ):
+            try:
+                et_bytes = bytes(eventType) if not isinstance(eventType, (bytes, str)) else eventType
+                if et_bytes in (b"windows_generic_MSG", "windows_generic_MSG"):
+                    self.video_canvas.handle_win32_raw_input_msg(int(message))
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def _sync_layout_geometry(self):
         w = self.central_host.width() or self.width()
@@ -649,6 +678,7 @@ class DavMainWindow(QMainWindow):
         if ev_type == QEvent.Type.WindowStateChange and hasattr(self, "overlay_controls"):
             self.overlay_controls.set_fullscreen(self.isFullScreen())
         if ev_type in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange) and hasattr(self, "video_canvas"):
+            self.video_canvas.sync_pointer_lock()
             self.video_canvas.sync_local_cursor()
 
     def _toggle_clean_view(self):
@@ -790,6 +820,7 @@ class DavMainWindow(QMainWindow):
 
             self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_ALL))
         self._sync_overlay_controls_state()
+        self.video_canvas.sync_pointer_lock()
         self.video_canvas.sync_local_cursor()
         self.video_canvas.update()
         state_lbl = "ATIVADO" if turning_on else "PAUSADO"
@@ -1682,6 +1713,7 @@ class DavMainWindow(QMainWindow):
 
             self.engine.send_remote_input(InputEventPacket(ev_type=EvType.RELEASE_MOUSE))
         self._sync_overlay_controls_state()
+        self.video_canvas.sync_pointer_lock()
         self.video_canvas.sync_local_cursor()
         self.video_canvas.update()
         self._append_log("INFO", f"[Atalho Espectador] Envio de mouse remoto {'ATIVADO' if new_state else 'PAUSADO'}.")
@@ -1819,6 +1851,12 @@ class DavMainWindow(QMainWindow):
         self.page_sender.flash_warning("Controle remoto e privilegios elevados revogados imediatamente.")
         self._append_log("WARN", "[PANIC SWITCH] Todas as permissoes remotas foram revogadas pelo Host.")
 
+    @Slot(bool)
+    def _on_host_cursor_state_event(self, fps_locked: bool):
+        if self._is_closing or not self.is_receiving:
+            return
+        self.video_canvas.set_host_fps_cursor_locked(bool(fps_locked))
+
     @Slot(dict)
     def _on_remote_perms_event(self, perms: dict):
         if self._is_closing:
@@ -1861,6 +1899,7 @@ class DavMainWindow(QMainWindow):
                 self._append_log("WARN", "[Controles] O Transmissor desativou controles / gamepads remotos.")
             self.view_workspace.update_peer_permissions(perms)
             self._sync_overlay_controls_state()
+            self.video_canvas.sync_pointer_lock()
             self.video_canvas.sync_local_cursor()
             self.video_canvas.update()
 
@@ -3219,6 +3258,8 @@ class DavMainWindow(QMainWindow):
         self.view_troubleshoot.append_log(level, text)
 
     def closeEvent(self, event):
+        if hasattr(self, "video_canvas"):
+            self.video_canvas.release_pointer_lock()
         if self._should_minimize_to_tray_on_close():
             # D1-D: encerra obrigatoriamente qualquer sessao receptora (enviando 3x PEER_BYE + HTTP peer_bye)
             # antes de ocultar a janela na bandeja do sistema.

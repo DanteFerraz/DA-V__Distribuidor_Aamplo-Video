@@ -10,6 +10,7 @@ Autor: Dante Ferraz (MonoTech)
 from __future__ import annotations
 
 import logging
+import os
 from typing import List, Optional
 import numpy as np
 
@@ -42,6 +43,7 @@ class VideoDecoder(BaseDecoder):
     def __init__(self):
         self._h264_dec = None
         self._hevc_dec = None
+        self._decode_threads = min(8, max(4, os.cpu_count() or 4))
         self._reformatter = VideoReformatter() if (HAS_AV and VideoReformatter is not None) else None
         self.last_decode_corrupted: bool = False
         self.last_pixel_format: str = ""
@@ -63,7 +65,7 @@ class VideoDecoder(BaseDecoder):
             try:
                 dec = av.CodecContext.create("h264", "r")
                 dec.thread_type = "SLICE"
-                dec.thread_count = 4
+                dec.thread_count = self._decode_threads
                 dec.options = {"flags": "low_delay"}
                 dec.open()
                 self._h264_dec = dec
@@ -77,7 +79,7 @@ class VideoDecoder(BaseDecoder):
             try:
                 dec = av.CodecContext.create("hevc", "r")
                 dec.thread_type = "SLICE"
-                dec.thread_count = 4
+                dec.thread_count = self._decode_threads
                 dec.options = {"flags": "low_delay"}
                 dec.open()
                 self._hevc_dec = dec
@@ -98,7 +100,7 @@ class VideoDecoder(BaseDecoder):
         arr = None
         if self._reformatter is not None:
             try:
-                bgr_frame = self._reformatter.reformat(frame, format="bgr24", threads=4)
+                bgr_frame = self._reformatter.reformat(frame, format="bgr24", threads=self._decode_threads)
                 arr = bgr_frame.to_ndarray()
             except Exception:
                 arr = None

@@ -33,6 +33,7 @@ from src.dav.modules.audio.codec_opus import OpusAudioEncoder
 from src.dav.modules.capture.service import enumerate_system_monitors
 from src.dav.modules.capture.wayland_portal import WaylandPortalCapturer, is_wayland_session
 from src.dav.modules.codec.encoder import VideoEncoder
+from src.dav.modules.remote_desktop.host_cursor_probe import HostCursorProbe
 from src.dav.modules.remote_desktop.injector_base import ActiveInputLease, MonitorBounds
 from src.dav.modules.remote_desktop.protocol import (
     EvType,
@@ -56,6 +57,7 @@ from src.dav.modules.stream_engine.multipeer_state import (
     PENDING_APPROVAL_TTL_SEC,
     PENDING_HANDSHAKE_TTL_SEC,
     PendingPeerHandshake,
+    TripleFrameRing,
     broadcast_video_frame_interleaved,
 )
 from src.dav.modules.telemetry.stage_probe import probe_init, probe_send as _probe_send
@@ -250,6 +252,8 @@ class SenderTransportEndpoint:
         self._last_pli_handled_mono: float = 0.0
         self._last_hb_sent_mono: float = 0.0
         self._last_rekey_check_mono: float = 0.0
+        self._last_cursor_probe_mono: float = 0.0
+        self._cursor_probe = HostCursorProbe(monitor_bounds=monitor_bounds or MonitorBounds(), debounce_ticks=2)
         self._bootstrap_packets: List[Tuple[bytes, Tuple[str, int], bool]] = []
         if initial_packet and initial_addr:
             self._bootstrap_packets.append((bytes(initial_packet), normalize_recv_addr(initial_addr), False))
@@ -779,7 +783,10 @@ class SenderTransportEndpoint:
             return
         self._last_bitrate_coord_mono = now
         peer_states: List[Dict[str, object]] = []
+        any_congested = False
         if self.dp.pake.confirmed and self._primary_approved:
+            if self.dp.sqp.loss_rate >= 0.02 or self.dp.sqp.owd_gradient_ms >= 8.0:
+                any_congested = True
             peer_states.append({
                 "estimated_bps": self.dp.sqp.estimated_bps,
                 "is_lan": (self._primary_route_kind == "direct" and is_lan_address(self.target_ip)),
@@ -789,18 +796,32 @@ class SenderTransportEndpoint:
         for ex in list(self._extra_peers.values()):
             if ex["dp"].pake.confirmed and ex.get("approved"):
                 rk = str(ex.get("route_kind") or "direct")
+                if ex["dp"].sqp.loss_rate >= 0.02 or ex["dp"].sqp.owd_gradient_ms >= 8.0:
+                    any_congested = True
                 peer_states.append({
                     "estimated_bps": ex["dp"].sqp.estimated_bps,
                     "is_lan": (rk == "direct" and is_lan_address(ex["addr"][0])),
                     "is_relay": rk != "direct",
                     "loss_rate": ex["dp"].sqp.loss_rate,
                 })
-        if len(peer_states) >= 2 or any(bool(s["is_relay"]) for s in peer_states):
+        if len(peer_states) >= 2 or any(bool(s["is_relay"]) for s in peer_states) or any_congested:
             target_kbps = self._bitrate_coord.compute_target_kbps(
                 peer_states,
                 configured_kbps=self._bitrate_kbps,
             )
             self._active_encoder.update_rate_budget(target_kbps)
+        elif len(peer_states) == 1 and getattr(self._active_encoder, "bitrate_kbps", self._bitrate_kbps) < self._bitrate_kbps:
+            self._active_encoder.update_rate_budget(self._bitrate_kbps)
+
+    def _broadcast_host_cursor_state(self, fps_locked: bool) -> None:
+        payload = json.dumps({"fps_cursor_locked": bool(fps_locked)}, separators=(",", ":")).encode("utf-8")
+        if self.dp.pake.confirmed and self._primary_approved and self.security_gate.permissions.allow_mouse:
+            wf = self.workspace_agent.channel.send_unreliable(WsMsgType.HOST_CURSOR_STATE, payload)
+            self.dp.send_workspace_datagram(wf)
+        for entry in list(self._extra_peers.values()):
+            if entry["dp"].pake.confirmed and entry.get("approved") and entry["gate"].permissions.allow_mouse:
+                wf = entry["ws_agent"].channel.send_unreliable(WsMsgType.HOST_CURSOR_STATE, payload)
+                entry["dp"].send_workspace_datagram(wf)
 
     def _handle_host_ws_messages(self, peer_id: str, accepted_msgs: list) -> None:
         for msg in accepted_msgs:
@@ -893,8 +914,14 @@ class SenderTransportEndpoint:
             if entry["dp"].pake.confirmed:
                 for rf in entry["ws_agent"].channel.poll_retransmits(now_mono=now_m):
                     entry["dp"].send_workspace_datagram(rf)
-        # Heartbeat AEAD leve a cada 1.5s + verificacao periodica de rekey + retry handshakes
+        # Heartbeat AEAD leve a cada 1.5s + sonda cursor FPS 40ms + rekey + retry handshakes
         self._tick_pending_handshakes(now_m)
+        if (now_m - self._last_cursor_probe_mono) >= 0.040:
+            self._last_cursor_probe_mono = now_m
+            if self.has_any_confirmed_peer():
+                changed_locked = self._cursor_probe.poll()
+                if changed_locked is not None:
+                    self._broadcast_host_cursor_state(changed_locked)
         if (now_m - self._last_hb_sent_mono) >= 1.5:
             self._last_hb_sent_mono = now_m
             if self.dp.pake.confirmed:
@@ -1414,6 +1441,8 @@ class SenderTransportEndpoint:
                         if encoder is not None:
                             encoder.request_keyframe(force=True)
                         self.workspace_agent.broadcast_permissions()
+                        if self._cursor_probe.is_locked:
+                            self._broadcast_host_cursor_state(True)
                         SecurityAuditLog.record("peer_approved", {"peer_id": pid, "ip": self.target_ip})
                         self._emit_event(("REMOTE_PERMS", self.security_gate.permissions.to_dict()))
                         self._emit_peer_roster()
@@ -2173,13 +2202,8 @@ def run_sender_subprocess(
             if wgc_mon_idx > len(all_monitors):
                 wgc_mon_idx = 1
 
-            shared_frame_buf = np.zeros((height, width, 4), dtype=np.uint8)
-            local_enc_buf = np.zeros((height, width, 4), dtype=np.uint8)
-            buf_lock = threading.Lock()
+            wgc_ring = TripleFrameRing(height=height, width=width, channels=4)
             has_first_frame = threading.Event()
-            _t_latest_cap_start = time.perf_counter()
-            _t_latest_cap_end = time.perf_counter()
-            cap_id = 0
 
             capture = WindowsCapture(
                 cursor_capture=True,
@@ -2189,12 +2213,13 @@ def run_sender_subprocess(
 
             @capture.event
             def on_frame_arrived(frame: Frame, ctrl: InternalCaptureControl):
-                nonlocal cap_id, _t_latest_cap_start, _t_latest_cap_end, total_frames_captured
+                nonlocal total_frames_captured
                 if stop_event.is_set():
                     ctrl.stop()
                     return
 
                 _t0 = time.perf_counter()
+                dst_buf = wgc_ring.write_buffer()
                 if frame.width != width or frame.height != height:
                     if _HAS_CV2:
                         interp = (
@@ -2202,20 +2227,15 @@ def run_sender_subprocess(
                             if (frame.width > width or frame.height > height)
                             else cv2.INTER_LINEAR
                         )
-                        with buf_lock:
-                            cv2.resize(
-                                frame.frame_buffer, (width, height),
-                                dst=shared_frame_buf, interpolation=interp,
-                            )
+                        cv2.resize(
+                            frame.frame_buffer, (width, height),
+                            dst=dst_buf, interpolation=interp,
+                        )
                 else:
-                    with buf_lock:
-                        np.copyto(shared_frame_buf, frame.frame_buffer)
+                    np.copyto(dst_buf, frame.frame_buffer)
                 _t1 = time.perf_counter()
 
-                _t_latest_cap_start = _t0
-                _t_latest_cap_end = _t1
-                cap_id += 1
-                total_frames_captured = cap_id
+                total_frames_captured = wgc_ring.publish_write(_t0, _t1)
                 has_first_frame.set()
 
             @capture.event
@@ -2226,6 +2246,7 @@ def run_sender_subprocess(
                 nonlocal wgc_ctrl
                 if wgc_ctrl is not None:
                     return wgc_ctrl
+                wgc_ring.reset()
                 ctrl = capture.start_free_threaded()
                 print(f"[Sender WGC] Captura Direct3D ativa no Monitor {wgc_mon_idx} ({src_w}x{src_h} -> {width}x{height} @ {fps} FPS).")
                 return ctrl
@@ -2238,6 +2259,7 @@ def run_sender_subprocess(
                     except Exception:
                         pass
                     wgc_ctrl = None
+                    wgc_ring.reset()
                     has_first_frame.clear()
 
             if is_streaming_active.is_set() and transport.has_any_confirmed_peer():
@@ -2607,8 +2629,8 @@ def run_sender_subprocess(
         active_codec_tag = encoder.active_backend_name
 
         frame_interval = 1.0 / float(max(1, fps))
-        min_frame_spacing = frame_interval * 0.96
-        t_target = time.perf_counter() + frame_interval
+        min_frame_spacing = frame_interval * 0.94
+        static_keepalive_sec = 0.250
         last_encode_t = 0.0
         last_encoded_cap_id = -1
 
@@ -2618,13 +2640,14 @@ def run_sender_subprocess(
             if not is_streaming_active.is_set() or not transport.has_any_confirmed_peer():
                 if wgc_ctrl is not None:
                     _stop_wgc_capture()
+                    last_encoded_cap_id = -1
                 time.sleep(0.02)
-                t_target = time.perf_counter() + frame_interval
                 continue
 
             if wgc_ctrl is None:
                 try:
                     wgc_ctrl = _start_wgc_capture()
+                    last_encoded_cap_id = -1
                     t_wait_first = time.monotonic() + 1.2
                     while not stop_event.is_set() and not has_first_frame.is_set() and time.monotonic() < t_wait_first:
                         transport.poll_control(encoder)
@@ -2634,34 +2657,40 @@ def run_sender_subprocess(
                     time.sleep(0.5)
                     continue
 
-            with buf_lock:
-                np.copyto(local_enc_buf, shared_frame_buf)
-                cur_cap_id = cap_id
+            now = time.perf_counter()
+            if last_encode_t > 0.0:
+                next_allowed_t = last_encode_t + min_frame_spacing
+                rem = next_allowed_t - now
+                if rem > 0.002:
+                    time.sleep(rem - 0.001)
+                while time.perf_counter() < next_allowed_t and not stop_event.is_set():
+                    pass
+
+            enc_buf, cur_cap_id, t_cap_s, t_cap_e, is_new = wgc_ring.acquire_latest(last_encoded_cap_id)
+            force_idr_pending = bool(getattr(encoder, "_force_next_idr", False))
+            elapsed_since_enc = (time.perf_counter() - last_encode_t) if last_encode_t > 0.0 else static_keepalive_sec
+
+            if cur_cap_id == 0:
+                wgc_ring.new_frame_evt.wait(timeout=0.016)
+                continue
+
+            # Evita re-codificar quadros duplicados durante picos de GPU 3D (elimina beat judder),
+            # mantendo refresh leve em telas completamente estaticas ou IDR solicitado por PLI.
+            if (not is_new) and (not force_idr_pending) and (elapsed_since_enc < static_keepalive_sec):
+                wait_slice = min(0.016, max(0.002, static_keepalive_sec - elapsed_since_enc))
+                wgc_ring.new_frame_evt.wait(timeout=wait_slice)
+                input_wake_evt.clear()
+                continue
 
             last_encode_t = time.perf_counter()
             last_encoded_cap_id = cur_cap_id
+            input_wake_evt.clear()
             _encode_and_transmit_frame(
-                local_enc_buf,
-                _t_latest_cap_start,
-                _t_latest_cap_end,
+                enc_buf,
+                t_cap_s,
+                t_cap_e,
                 encoder,
             )
-
-            now = time.perf_counter()
-            min_next_t = last_encode_t + min_frame_spacing
-            effective_target = max(t_target, min_next_t)
-            slack = effective_target - now
-            if slack > 0.002:
-                woke = input_wake_evt.wait(timeout=slack - 0.001)
-                if woke:
-                    input_wake_evt.clear()
-                    # Permite despertar adiantado apenas se ja houve novo quadro WGC e respeita teto de FPS
-                    if cap_id != last_encoded_cap_id and time.perf_counter() >= min_next_t:
-                        effective_target = time.perf_counter()
-            while time.perf_counter() < effective_target:
-                pass
-            input_wake_evt.clear()
-            t_target = max(t_target + frame_interval, last_encode_t + frame_interval, time.perf_counter())
 
         encoder.close()
 

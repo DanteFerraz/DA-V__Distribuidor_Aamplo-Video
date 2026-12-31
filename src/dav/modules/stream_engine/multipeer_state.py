@@ -16,8 +16,10 @@ Centraliza entre `SenderWorker` e `SubprocessSender`:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+import numpy as np
 
 from src.dav.modules.transport_p2p.data_plane import (
     DataPlaneSender,
@@ -34,6 +36,66 @@ MAX_PENDING_HANDSHAKES = 16
 MAX_PENDING_PER_IP = 2
 PENDING_HANDSHAKE_TTL_SEC = 8.0   # Expira handshakes PAKE nao confirmados (anti-DoS de slots)
 PENDING_APPROVAL_TTL_SEC = 35.0   # Expira peers aguardando HostApprovalDialog (timeout modal 30s + margem)
+
+
+class TripleFrameRing:
+    """
+    Anel Triple-Buffer O(1) sem copia sob mutex entre thread de captura (WGC) e thread de encode.
+    - Produtor grava em `write_buffer()` fora do lock e chama `publish_write()` (permutacao O(1)).
+    - Consumidor chama `acquire_latest(last_cap_id)` (permutacao O(1)), recebendo flag `is_new`
+      para nunca re-codificar quadros repetidos nem disputar copia de 8.3 MB com D3D11/WGC.
+    """
+
+    def __init__(self, height: int, width: int, channels: int = 4):
+        self.height = int(height)
+        self.width = int(width)
+        self._bufs = [
+            np.zeros((self.height, self.width, int(channels)), dtype=np.uint8)
+            for _ in range(3)
+        ]
+        self._write_idx: int = 0
+        self._latest_idx: int = 1
+        self._read_idx: int = 2
+        self._cap_id: int = 0
+        self._t_cap_start: float = 0.0
+        self._t_cap_end: float = 0.0
+        self._lock = threading.Lock()
+        self.new_frame_evt = threading.Event()
+
+    def write_buffer(self) -> np.ndarray:
+        return self._bufs[self._write_idx]
+
+    def publish_write(self, t_cap_start: float, t_cap_end: float) -> int:
+        with self._lock:
+            self._write_idx, self._latest_idx = self._latest_idx, self._write_idx
+            self._cap_id += 1
+            self._t_cap_start = t_cap_start
+            self._t_cap_end = t_cap_end
+            cid = self._cap_id
+        self.new_frame_evt.set()
+        return cid
+
+    def acquire_latest(self, last_encoded_cap_id: int) -> Tuple[np.ndarray, int, float, float, bool]:
+        with self._lock:
+            cid = self._cap_id
+            if cid == 0:
+                return self._bufs[self._read_idx], 0, 0.0, 0.0, False
+            if cid != last_encoded_cap_id:
+                self._read_idx, self._latest_idx = self._latest_idx, self._read_idx
+                self.new_frame_evt.clear()
+                return self._bufs[self._read_idx], cid, self._t_cap_start, self._t_cap_end, True
+            return self._bufs[self._read_idx], cid, self._t_cap_start, self._t_cap_end, False
+
+    @property
+    def cap_id(self) -> int:
+        return self._cap_id
+
+    def reset(self) -> None:
+        with self._lock:
+            self._cap_id = 0
+            self._t_cap_start = 0.0
+            self._t_cap_end = 0.0
+            self.new_frame_evt.clear()
 
 
 @dataclass
@@ -101,16 +163,19 @@ def broadcast_video_frame_interleaved(
     peer_batches: List[Tuple[MicroPacer, List[bytes]]] = []
     peer_refs: List[Tuple[DataPlaneSender, int]] = []
     max_m_global = 0
-    any_heavy_loss = False
+    max_k_global = 0
+    any_congested = False
 
     for mtu, group_dps in by_mtu.items():
         k_est = max(1, (len(compressed_payload) + mtu - 1) // mtu)
+        if k_est > max_k_global:
+            max_k_global = k_est
         peer_m_list: List[int] = []
         for dp in group_dps:
             m_val = dp.choose_fec_parity(k_est, is_keyframe)
             peer_m_list.append(m_val)
-            if (dp.sqp.loss_rate >= 0.08) and (dp.sqp.owd_gradient_ms >= 15.0):
-                any_heavy_loss = True
+            if (dp.sqp.loss_rate >= 0.015) or (dp.sqp.owd_gradient_ms >= 5.0):
+                any_congested = True
         grp_max_m = max(peer_m_list) if peer_m_list else 0
         if grp_max_m > max_m_global:
             max_m_global = grp_max_m
@@ -140,10 +205,12 @@ def broadcast_video_frame_interleaved(
     if not peer_batches:
         return 0, 0, max_m_global
 
+    large_burst = is_keyframe or (max_k_global >= 28)
+    eff_span = min(0.0045, max(0.0020, max_k_global * 0.000028)) if large_burst else 0.0020
     sent_pkts, total_bytes, per_peer_bytes = MultiPeerInterleavedPacer.send_interleaved(
         peer_batches,
-        max_span_sec=0.002,
-        cut_through=not any_heavy_loss,
+        max_span_sec=eff_span,
+        cut_through=(not large_burst) and (not any_congested),
         stop_check=stop_check,
     )
     for (dp, fid), p_bytes in zip(peer_refs, per_peer_bytes):

@@ -87,6 +87,7 @@ class WsMsgType(IntEnum):
     GAMEPAD_RUMBLE_ACK = 0x0C
     GAMEPAD_ROSTER = 0x0D
     PLI_REQ = 0x0E
+    HOST_CURSOR_STATE = 0x0F
     PEER_BYE = 0x7E
 
 
@@ -146,7 +147,7 @@ class InputEventPacket:
         ver, ev_t, btns, mods, xv, yv, kw, ts_us = INPUT_STRUCT.unpack(data)
         if ver != INPUT_PROTOCOL_VERSION:
             return None
-        if ev_t < EvType.MOVE_ABS or ev_t > EvType.GAMEPAD_STATE:
+        if ev_t < EvType.MOVE_ABS or ev_t > EvType.RELEASE_MOUSE:
             return None
         return cls(
             version=ver,

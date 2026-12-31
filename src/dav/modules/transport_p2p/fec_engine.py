@@ -132,14 +132,16 @@ class AdaptiveFecPolicy:
         severe_queue = owd_gradient_ms > 10.0
 
         if is_keyframe:
-            # Keyframes (incluindo Mega-IDRs > 200 shards) SEMPRE recebem protecao FEC!
+            # Keyframes (incluindo Mega-IDRs > 200 shards) recebem protecao FEC proporcional
             if loss_rate >= 0.03 and not severe_queue:
                 m = math.ceil(eff_block_k * min(0.25, max(0.12, loss_rate * 2.5)))
-                return min(eff_max_m, max(3, m))
+                return min(eff_max_m, max(4, m))
             if loss_rate >= 0.005:
-                return min(eff_max_m, max(2, math.ceil(eff_block_k * 0.12)))
+                return min(eff_max_m, max(3, math.ceil(eff_block_k * 0.12)))
             if k_data > SINGLE_BLOCK_MAX_K:
-                return min(eff_max_m, 3)
+                return min(eff_max_m, max(4, math.ceil(eff_block_k * 0.045)))
+            if k_data >= 40:
+                return min(eff_max_m, max(3, math.ceil(eff_block_k * 0.045)))
             return min(eff_max_m, 2 if k_data >= 24 else 1)
 
         if severe_queue:

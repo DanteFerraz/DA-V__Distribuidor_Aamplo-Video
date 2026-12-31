@@ -127,7 +127,8 @@ class VideoEncoder(BaseEncoder):
             return
 
         maxrate_kbps = max(1200, int(self.bitrate_kbps * 1.25))
-        bufsize_kbps = max(1600, int(self.bitrate_kbps * 0.50))
+        bufsize_kbps = max(1400, int(self.bitrate_kbps * 0.35))
+        gop_frames = max(self.fps * 2, self.fps * 10)
         pix_candidates = self._candidate_pixel_formats()
 
         # 1. Tentativa primaria: NVENC GPU (BT.709, p4 VBR CQ + Spatial AQ, croma 4:4:4 com fallback 4:2:0)
@@ -152,7 +153,7 @@ class VideoEncoder(BaseEncoder):
                         "b": f"{self.bitrate_kbps}k",
                         "maxrate": f"{maxrate_kbps}k",
                         "bufsize": f"{bufsize_kbps}k",
-                        "g": str(self.fps * 2),
+                        "g": str(gop_frames),
                         "forced-idr": "1",
                         "repeat-headers": "1",
                         "bf": "0",
@@ -168,7 +169,7 @@ class VideoEncoder(BaseEncoder):
                         "delay": "0",
                         "rc": "cbr",
                         "b": f"{self.bitrate_kbps}k",
-                        "g": str(self.fps * 2),
+                        "g": str(gop_frames),
                         "forced-idr": "1",
                         "repeat-headers": "1",
                         "bf": "0",
@@ -184,7 +185,7 @@ class VideoEncoder(BaseEncoder):
                         ctx.pix_fmt = pix_fmt
                         ctx.time_base = Fraction(1, self.fps)
                         ctx.bit_rate = self.bitrate_kbps * 1000
-                        ctx.gop_size = self.fps * 2
+                        ctx.gop_size = gop_frames
                         ctx.max_b_frames = 0
                         self._tag_bt709_context(ctx)
                         if self._vbv_clamp_active and "maxrate" not in nv_opts:
@@ -225,12 +226,12 @@ class VideoEncoder(BaseEncoder):
                     ctx.pix_fmt = pix_fmt
                     ctx.time_base = Fraction(1, self.fps)
                     ctx.bit_rate = self.bitrate_kbps * 1000
-                    ctx.gop_size = self.fps * 2
+                    ctx.gop_size = gop_frames
                     ctx.max_b_frames = 0
                     ctx.thread_count = cpu_threads
                     self._tag_bt709_context(ctx)
                     x264_params = (
-                        f"repeat-headers=1:keyint={self.fps * 2}:min-keyint=1:"
+                        f"repeat-headers=1:keyint={gop_frames}:min-keyint=1:"
                         f"sliced-threads=1:threads={cpu_threads}:sync-lookahead=0:rc-lookahead=0:"
                         "colorprim=bt709:transfer=bt709:colormatrix=bt709"
                     )

@@ -44,6 +44,7 @@ from src.dav.kernel.contracts import (
     EVENT_CLIENT_KEYBOARD_PROFILE,
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
+    EVENT_HOST_CURSOR_STATE,
     EVENT_PEER_APPROVAL_REQUEST,
     EVENT_PEER_DISCONNECTED,
     EVENT_PEER_ROSTER_CHANGED,
@@ -978,6 +979,9 @@ class StreamEngineService:
                 except Exception:
                     pass
 
+        def _on_host_cursor_state(fps_locked: bool) -> None:
+            self.bus.publish(EVENT_HOST_CURSOR_STATE, bool(fps_locked))
+
         self._peer_remote_perms = WorkspacePermissions()
         receiver = ReceiverWorker(
             sock=sock,
@@ -996,6 +1000,7 @@ class StreamEngineService:
             on_file_status=_on_file_desk,
             on_shell_output=_on_shell_desk,
             on_input_echo=_on_echo_desk,
+            on_host_cursor_state=_on_host_cursor_state,
             routing_pin=routing_pin or pin,
             relay_proto=relay_proto,
             relay_canonical_host=relay_canonical_host,

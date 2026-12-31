@@ -13,8 +13,11 @@ FEC GF(2^8), retorno de feedback SQP e suporte a multiplexacao de audio PT_AUDIO
 from __future__ import annotations
 
 import collections
+import ctypes
 import logging
+import select
 import socket
+import sys
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
@@ -90,6 +93,7 @@ class ReceiverWorker:
         on_shell_output: Optional[Callable[[str], None]] = None,
         on_input_echo: Optional[Callable[[float, float], None]] = None,
         on_rumble_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_host_cursor_state: Optional[Callable[[bool], None]] = None,
         gamepad_backend: Optional[BaseGamepadBackend] = None,
         enable_gamepad_capture: bool = True,
         routing_pin: str = "",
@@ -142,9 +146,10 @@ class ReceiverWorker:
         self.on_shell_output = on_shell_output
         self.on_input_echo = on_input_echo
         self.on_rumble_event = on_rumble_event
+        self.on_host_cursor_state = on_host_cursor_state
 
         try:
-            self.sock.settimeout(0.015)
+            self.sock.setblocking(False)
         except Exception:
             pass
         try:
@@ -493,6 +498,32 @@ class ReceiverWorker:
         self.request_pli(force=False)
 
     def _run_loop(self) -> None:
+        winmm_active = False
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+                winmm_active = True
+            except Exception:
+                pass
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
+            except Exception:
+                pass
+        try:
+            self.sock.setblocking(False)
+        except Exception:
+            pass
+        try:
+            self._run_loop_body()
+        finally:
+            if winmm_active:
+                try:
+                    ctypes.windll.winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+
+    def _run_loop_body(self) -> None:
         interval_frames = 0
         cumulative_frames = 0
         total_packets = 0
@@ -592,303 +623,319 @@ class ReceiverWorker:
             ):
                 self._start_http_relay_if_needed()
 
-            from_http_relay = False
-            was_udp_relay = False
+            batch_pkts: List[Tuple[bytes, Tuple[str, int], bool]] = []
             if self._http_rx_queue:
-                raw_pkt = self._http_rx_queue.popleft()
-                addr = self.relay_addr or ("http-relay", 443)
-                from_http_relay = True
+                while self._http_rx_queue and len(batch_pkts) < 32:
+                    batch_pkts.append((self._http_rx_queue.popleft(), self.relay_addr or ("http-relay", 443), True))
             else:
                 try:
-                    raw_pkt, raw_addr = self.sock.recvfrom(65536)
-                    addr = normalize_recv_addr(raw_addr)
-                except socket.timeout:
-                    continue
-                except (BlockingIOError, OSError):
+                    rlist, _, _ = select.select([self.sock], [], [], 0.004)
+                except (OSError, ValueError):
+                    if not self._running:
+                        break
                     time.sleep(0.001)
                     continue
+                if rlist:
+                    for _ in range(32):
+                        try:
+                            pkt_in, raw_addr = self.sock.recvfrom(65536)
+                        except (BlockingIOError, socket.timeout, OSError):
+                            break
+                        if pkt_in:
+                            batch_pkts.append((pkt_in, normalize_recv_addr(raw_addr), False))
 
-            if not raw_pkt:
+            if not batch_pkts:
                 continue
 
-            total_packets += 1
-            interval_bytes += len(raw_pkt)
+            for raw_pkt, addr, from_http_relay in batch_pkts:
+                if not self._running:
+                    break
+                was_udp_relay = False
+                total_packets += 1
+                interval_bytes += len(raw_pkt)
 
-            if raw_pkt.startswith(MAGIC_RLY3) or raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
-                unwrapped = unwrap_relay_packet(raw_pkt)
-                if unwrapped:
-                    r_pin, _, payload = unwrapped
-                    if r_pin in (self.routing_pin, self.routing_pin[:8]):
-                        was_udp_relay = True
-                        if payload in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
-                            if not self._punch_locked and self.relay_addr:
-                                self._use_relay = True
-                                self._punch_locked = True
-                                self._send_to_sender(self.dp.build_pake_syn())
-                            continue
-                        raw_pkt = payload
+                if raw_pkt.startswith(MAGIC_RLY3) or raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
+                    unwrapped = unwrap_relay_packet(raw_pkt)
+                    if unwrapped:
+                        r_pin, _, payload = unwrapped
+                        if r_pin in (self.routing_pin, self.routing_pin[:8]):
+                            was_udp_relay = True
+                            if payload in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
+                                if not self._punch_locked and self.relay_addr:
+                                    self._use_relay = True
+                                    self._punch_locked = True
+                                    self._send_to_sender(self.dp.build_pake_syn())
+                                continue
+                            raw_pkt = payload
 
-            if raw_pkt in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
-                if not self._punch_locked and self.relay_addr:
-                    self._use_relay = True
-                    self._punch_locked = True
-                    self._send_to_sender(self.dp.build_pake_syn())
-                continue
+                if raw_pkt in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
+                    if not self._punch_locked and self.relay_addr:
+                        self._use_relay = True
+                        self._punch_locked = True
+                        self._send_to_sender(self.dp.build_pake_syn())
+                    continue
 
-            ev = self.dp.process_packet(raw_pkt)
-            kind = ev["kind"]
+                ev = self.dp.process_packet(raw_pkt)
+                kind = ev["kind"]
 
-            if kind == "pake_rejected":
-                reason = str(ev.get("reject_reason") or "auth_failed")
-                self._running = False
-                self._stop_http_relay()
-                if self.on_auth_rejected:
-                    try:
-                        self.on_auth_rejected(reason)
-                    except Exception:
-                        pass
-                break
+                if kind == "pake_rejected":
+                    reason = str(ev.get("reject_reason") or "auth_failed")
+                    self._running = False
+                    self._stop_http_relay()
+                    if self.on_auth_rejected:
+                        try:
+                            self.on_auth_rejected(reason)
+                        except Exception:
+                            pass
+                    break
 
-            if kind == "pake_auth_mismatch":
-                if not self.dp.pake.confirmed:
-                    bad_ack_count += 1
-                    if first_bad_ack_mono == 0.0:
-                        first_bad_ack_mono = mono_now
-                    if bad_ack_count >= 2:
-                        self._running = False
-                        self._stop_http_relay()
-                        if self.on_auth_rejected:
-                            try:
-                                self.on_auth_rejected("auth_failed")
-                            except Exception:
-                                pass
-                        break
-                continue
+                if kind == "pake_auth_mismatch":
+                    if not self.dp.pake.confirmed:
+                        bad_ack_count += 1
+                        if first_bad_ack_mono == 0.0:
+                            first_bad_ack_mono = mono_now
+                        if bad_ack_count >= 2:
+                            self._running = False
+                            self._stop_http_relay()
+                            if self.on_auth_rejected:
+                                try:
+                                    self.on_auth_rejected("auth_failed")
+                                except Exception:
+                                    pass
+                            break
+                    continue
 
-            if kind == "pake_cookie":
-                if ev["reply_pake"] is not None:
-                    if from_http_relay and self._http_relay is not None:
-                        self._http_relay.send_datagram(ev["reply_pake"])
-                    elif (was_udp_relay or self._use_relay) and self.relay_addr:
-                        sendto_dualstack(
-                            self.sock,
-                            self._relay_framer.wrap(ev["reply_pake"]),
-                            self.relay_addr[0],
-                            self.relay_addr[1],
-                        )
-                    else:
-                        sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
-                continue
+                if kind == "pake_cookie":
+                    if ev["reply_pake"] is not None:
+                        if from_http_relay and self._http_relay is not None:
+                            self._http_relay.send_datagram(ev["reply_pake"])
+                        elif (was_udp_relay or self._use_relay) and self.relay_addr:
+                            sendto_dualstack(
+                                self.sock,
+                                self._relay_framer.wrap(ev["reply_pake"]),
+                                self.relay_addr[0],
+                                self.relay_addr[1],
+                            )
+                        else:
+                            sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
+                    continue
 
-            if kind == "heartbeat":
-                continue
+                if kind == "heartbeat":
+                    continue
 
-            if kind == "rekey":
-                if ev["rekey_reply"] is not None:
-                    self._send_to_sender(ev["rekey_reply"])
-                continue
+                if kind == "rekey":
+                    if ev["rekey_reply"] is not None:
+                        self._send_to_sender(ev["rekey_reply"])
+                    continue
 
-            if kind == "pake":
-                from_udp_relay = bool((not from_http_relay) and (was_udp_relay or self._is_udp_relay_addr(addr)))
-                from_any_relay = from_http_relay or from_udp_relay
-                route_switched = False
-                if not self._punch_locked or ((self._use_relay or self._use_http_relay) and not from_any_relay) or (
-                    not from_any_relay
-                    and self._sender_addr
-                    and not is_lan_address(self._sender_addr[0])
-                    and is_lan_address(addr[0])
-                ):
+                if kind == "pake":
+                    from_udp_relay = bool((not from_http_relay) and (was_udp_relay or self._is_udp_relay_addr(addr)))
+                    from_any_relay = from_http_relay or from_udp_relay
+                    route_switched = False
+                    if not self._punch_locked or ((self._use_relay or self._use_http_relay) and not from_any_relay) or (
+                        not from_any_relay
+                        and self._sender_addr
+                        and not is_lan_address(self._sender_addr[0])
+                        and is_lan_address(addr[0])
+                    ):
+                        if from_http_relay:
+                            self._use_http_relay = True
+                            self._use_relay = False
+                        elif from_udp_relay:
+                            self._use_relay = True
+                            self._stop_http_relay()
+                        else:
+                            self._sender_addr = addr
+                            self._use_relay = False
+                            self._stop_http_relay()
+                        self._punch_locked = True
+                        route_switched = True
+
+                    if ev["reply_pake"] is not None:
+                        if from_http_relay and self._http_relay is not None:
+                            self._http_relay.send_datagram(ev["reply_pake"])
+                        elif (from_udp_relay or self._use_relay) and self.relay_addr:
+                            sendto_dualstack(
+                                self.sock,
+                                self._relay_framer.wrap(ev["reply_pake"]),
+                                self.relay_addr[0],
+                                self.relay_addr[1],
+                            )
+                        else:
+                            sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
+
+                    if self.dp.pake.confirmed:
+                        first_bad_ack_mono = 0.0
+                        if (ev["newly_confirmed"] or route_switched or not self._route_locked_emitted) and self.on_route_locked:
+                            self._route_locked_emitted = True
+                            if self._use_http_relay:
+                                mode_tag = (
+                                    "Blind Relay WSS"
+                                    if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                                    else "Blind Relay HTTP"
+                                )
+                                log_ep = self.relay_addr or addr
+                            elif self._use_relay:
+                                mode_tag = "Blind Relay UDP"
+                                log_ep = self.relay_addr or addr
+                            elif is_lan_address(addr[0]):
+                                mode_tag = "LAN Direto"
+                                log_ep = addr
+                            elif is_ipv6_address(addr[0]):
+                                mode_tag = "IPv6 P2P Direto"
+                                log_ep = addr
+                            else:
+                                mode_tag = "WAN P2P Direto"
+                                log_ep = addr
+                            self.on_route_locked(log_ep[0], log_ep[1], mode_tag)
+                        self._maybe_send_client_kb_profile()
+                    continue
+
+                if self.dp.pake.confirmed and not self._kb_profile_sent:
+                    self._maybe_send_client_kb_profile()
+
+                if ev["kind"] in ("video_frame", "audio_frame", "fragment", "workspace_msg") and not self._punch_locked:
                     if from_http_relay:
                         self._use_http_relay = True
                         self._use_relay = False
-                    elif from_udp_relay:
+                    elif was_udp_relay or self._is_udp_relay_addr(addr):
                         self._use_relay = True
-                        self._stop_http_relay()
                     else:
                         self._sender_addr = addr
                         self._use_relay = False
-                        self._stop_http_relay()
                     self._punch_locked = True
-                    route_switched = True
 
-                if ev["reply_pake"] is not None:
-                    if from_http_relay and self._http_relay is not None:
-                        self._http_relay.send_datagram(ev["reply_pake"])
-                    elif (from_udp_relay or self._use_relay) and self.relay_addr:
-                        sendto_dualstack(
-                            self.sock,
-                            self._relay_framer.wrap(ev["reply_pake"]),
-                            self.relay_addr[0],
-                            self.relay_addr[1],
-                        )
-                    else:
-                        sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
+                if ev["sqp_ack_pkt"] is not None and (mono_now - last_sqp_ack_sent >= 0.045):
+                    self._send_to_sender(ev["sqp_ack_pkt"])
+                    last_sqp_ack_sent = mono_now
 
-                if self.dp.pake.confirmed:
-                    first_bad_ack_mono = 0.0
-                    if (ev["newly_confirmed"] or route_switched or not self._route_locked_emitted) and self.on_route_locked:
-                        self._route_locked_emitted = True
-                        if self._use_http_relay:
-                            mode_tag = (
-                                "Blind Relay WSS"
-                                if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
-                                else "Blind Relay HTTP"
-                            )
-                            log_ep = self.relay_addr or addr
-                        elif self._use_relay:
-                            mode_tag = "Blind Relay UDP"
-                            log_ep = self.relay_addr or addr
-                        elif is_lan_address(addr[0]):
-                            mode_tag = "LAN Direto"
-                            log_ep = addr
-                        elif is_ipv6_address(addr[0]):
-                            mode_tag = "IPv6 P2P Direto"
-                            log_ep = addr
-                        else:
-                            mode_tag = "WAN P2P Direto"
-                            log_ep = addr
-                        self.on_route_locked(log_ep[0], log_ep[1], mode_tag)
-                    self._maybe_send_client_kb_profile()
-                continue
+                if ev["need_pli"]:
+                    self._request_pli()
 
-            if self.dp.pake.confirmed and not self._kb_profile_sent:
-                self._maybe_send_client_kb_profile()
-
-            if ev["kind"] in ("video_frame", "audio_frame", "fragment", "workspace_msg") and not self._punch_locked:
-                if from_http_relay:
-                    self._use_http_relay = True
-                    self._use_relay = False
-                elif was_udp_relay or self._is_udp_relay_addr(addr):
-                    self._use_relay = True
-                else:
-                    self._sender_addr = addr
-                    self._use_relay = False
-                self._punch_locked = True
-
-            if ev["sqp_ack_pkt"] is not None and (mono_now - last_sqp_ack_sent >= 0.045):
-                self._send_to_sender(ev["sqp_ack_pkt"])
-                last_sqp_ack_sent = mono_now
-
-            if ev["need_pli"]:
-                self._request_pli()
-
-            if kind == "workspace_msg" and ev["workspace_payload"]:
-                delivered = self.workspace_agent.handle_incoming_wire(ev["workspace_payload"], is_host=False)
-                for msg in delivered:
-                    if msg.msg_type == WsMsgType.PERM_UPDATE:
-                        p_dict = msg.decode_json() or {}
-                        self.peer_permissions = WorkspacePermissions.from_dict(p_dict)
-                        if self.on_permissions_changed:
-                            self.on_permissions_changed(self.peer_permissions.to_dict())
-                    elif msg.msg_type == WsMsgType.GAMEPAD_RUMBLE:
-                        req = RumbleRequestDTO.unpack(msg.payload)
-                        if req is not None:
-                            if self.gamepad_capturer is not None:
-                                ok, dev_name = self.gamepad_capturer.trigger_rumble(
-                                    local_slot=req.local_slot,
-                                    low_u16=req.low_freq_u16,
-                                    high_u16=req.high_freq_u16,
-                                    duration_ms=req.duration_ms,
-                                )
-                                b_name = self.gamepad_capturer.backend.backend_name
-                            else:
-                                ok, dev_name, b_name = False, "Capturador de controles desativado", "none"
-                            ack = RumbleAckDTO(
-                                local_slot=req.local_slot,
-                                ok=ok,
-                                request_id=req.request_id,
-                                sent_ts_us=req.sent_ts_us,
-                                device_name=dev_name,
-                                backend=b_name,
-                            )
-                            ack_frame = self.workspace_agent.channel.send_unreliable(
-                                WsMsgType.GAMEPAD_RUMBLE_ACK,
-                                ack.to_json_bytes(),
-                            )
-                            self.send_workspace_raw(ack_frame)
-                            if self.on_rumble_event is not None:
-                                self.on_rumble_event({
-                                    "local_slot": req.local_slot,
-                                    "ok": ok,
-                                    "device_name": dev_name,
-                                    "backend": b_name,
-                                    "is_test_pulse": req.is_test_pulse,
-                                })
-                    elif msg.msg_type == WsMsgType.INPUT_ECHO:
-                        echo_vals = unpack_input_echo(msg.payload)
-                        if echo_vals is not None:
-                            client_ts_us, _ = echo_vals
-                            now_us = int(time.perf_counter_ns() // 1000)
-                            rtt_ms = max(0.15, (now_us - client_ts_us) / 1000.0)
-                            if rtt_ms < 2000.0:
-                                if self.latest_input_rtt_ms <= 0.0:
-                                    self.latest_input_rtt_ms = rtt_ms
-                                else:
-                                    self.latest_input_rtt_ms = 0.65 * self.latest_input_rtt_ms + 0.35 * rtt_ms
-                                vid_owd = max(1.2, self.dp.latest_latency_ms or 1.8)
-                                # Input-to-Photon = meia ida input + captura/encode/decode pipeline + volta video
-                                itp_ms = (self.latest_input_rtt_ms * 0.5) + vid_owd + 6.2
-                                self.latest_input_to_photon_ms = round(itp_ms, 2)
-                                t_now_p = time.perf_counter()
-                                probe_send(
-                                    "input",
-                                    t_now_p - (itp_ms / 1000.0),
-                                    t_now_p,
-                                    0,
-                                    extra={"rtt_ms": round(self.latest_input_rtt_ms, 2)},
-                                )
-                                if self.on_input_echo:
-                                    self.on_input_echo(
-                                        round(self.latest_input_rtt_ms, 2),
-                                        self.latest_input_to_photon_ms,
+                if kind == "workspace_msg" and ev["workspace_payload"]:
+                    delivered = self.workspace_agent.handle_incoming_wire(ev["workspace_payload"], is_host=False)
+                    for msg in delivered:
+                        if msg.msg_type == WsMsgType.PERM_UPDATE:
+                            p_dict = msg.decode_json() or {}
+                            self.peer_permissions = WorkspacePermissions.from_dict(p_dict)
+                            if self.on_permissions_changed:
+                                self.on_permissions_changed(self.peer_permissions.to_dict())
+                        elif msg.msg_type == WsMsgType.HOST_CURSOR_STATE:
+                            c_dict = msg.decode_json() or {}
+                            if self.on_host_cursor_state is not None:
+                                self.on_host_cursor_state(bool(c_dict.get("fps_cursor_locked", False)))
+                        elif msg.msg_type == WsMsgType.GAMEPAD_RUMBLE:
+                            req = RumbleRequestDTO.unpack(msg.payload)
+                            if req is not None:
+                                if self.gamepad_capturer is not None:
+                                    ok, dev_name = self.gamepad_capturer.trigger_rumble(
+                                        local_slot=req.local_slot,
+                                        low_u16=req.low_freq_u16,
+                                        high_u16=req.high_freq_u16,
+                                        duration_ms=req.duration_ms,
                                     )
-                continue
+                                    b_name = self.gamepad_capturer.backend.backend_name
+                                else:
+                                    ok, dev_name, b_name = False, "Capturador de controles desativado", "none"
+                                ack = RumbleAckDTO(
+                                    local_slot=req.local_slot,
+                                    ok=ok,
+                                    request_id=req.request_id,
+                                    sent_ts_us=req.sent_ts_us,
+                                    device_name=dev_name,
+                                    backend=b_name,
+                                )
+                                ack_frame = self.workspace_agent.channel.send_unreliable(
+                                    WsMsgType.GAMEPAD_RUMBLE_ACK,
+                                    ack.to_json_bytes(),
+                                )
+                                self.send_workspace_raw(ack_frame)
+                                if self.on_rumble_event is not None:
+                                    self.on_rumble_event({
+                                        "local_slot": req.local_slot,
+                                        "ok": ok,
+                                        "device_name": dev_name,
+                                        "backend": b_name,
+                                        "is_test_pulse": req.is_test_pulse,
+                                    })
+                        elif msg.msg_type == WsMsgType.INPUT_ECHO:
+                            echo_vals = unpack_input_echo(msg.payload)
+                            if echo_vals is not None:
+                                client_ts_us, _ = echo_vals
+                                now_us = int(time.perf_counter_ns() // 1000)
+                                rtt_ms = max(0.15, (now_us - client_ts_us) / 1000.0)
+                                if rtt_ms < 2000.0:
+                                    if self.latest_input_rtt_ms <= 0.0:
+                                        self.latest_input_rtt_ms = rtt_ms
+                                    else:
+                                        self.latest_input_rtt_ms = 0.65 * self.latest_input_rtt_ms + 0.35 * rtt_ms
+                                    vid_owd = max(1.2, self.dp.latest_latency_ms or 1.8)
+                                    # Input-to-Photon = meia ida input + captura/encode/decode pipeline + volta video
+                                    itp_ms = (self.latest_input_rtt_ms * 0.5) + vid_owd + 6.2
+                                    self.latest_input_to_photon_ms = round(itp_ms, 2)
+                                    t_now_p = time.perf_counter()
+                                    probe_send(
+                                        "input",
+                                        t_now_p - (itp_ms / 1000.0),
+                                        t_now_p,
+                                        0,
+                                        extra={"rtt_ms": round(self.latest_input_rtt_ms, 2)},
+                                    )
+                                    if self.on_input_echo:
+                                        self.on_input_echo(
+                                            round(self.latest_input_rtt_ms, 2),
+                                            self.latest_input_to_photon_ms,
+                                        )
+                    continue
 
-            if kind == "audio_frame" and ev["audio_payload"] and self.on_audio:
-                self.on_audio(ev["audio_frame_id"], ev["tx_ts_us"], ev["audio_payload"])
+                if kind == "audio_frame" and ev["audio_payload"] and self.on_audio:
+                    self.on_audio(ev["audio_frame_id"], ev["tx_ts_us"], ev["audio_payload"])
 
-            elif kind == "video_frame" and ev["frame_bytes"]:
-                # Gate Zero-Ghosting: NUNCA libera P-frames orfaos apos ref_gap (fim do escape de 450 ms!)
-                if self._awaiting_clean_idr:
-                    awaiting_clean_idr = True
-                    self._awaiting_clean_idr = False
+                elif kind == "video_frame" and ev["frame_bytes"]:
+                    # Gate Zero-Ghosting: NUNCA libera P-frames orfaos apos ref_gap (fim do escape de 450 ms!)
+                    if self._awaiting_clean_idr:
+                        awaiting_clean_idr = True
+                        self._awaiting_clean_idr = False
 
-                if ev["is_keyframe"]:
-                    if awaiting_clean_idr and self.decoder is not None and hasattr(self.decoder, "flush"):
-                        self.decoder.flush()
-                    awaiting_clean_idr = False
-                elif ev.get("ref_gap"):
-                    awaiting_clean_idr = True
-                    awaiting_idr_since = mono_now
-                    self._request_pli()
-                elif awaiting_clean_idr:
-                    # Mantem o ultimo quadro integro congelado e reitera PLI autenticado ate chegar IDR limpo
-                    self._request_pli()
+                    if ev["is_keyframe"]:
+                        if awaiting_clean_idr and self.decoder is not None and hasattr(self.decoder, "flush"):
+                            self.decoder.flush()
+                        awaiting_clean_idr = False
+                    elif ev.get("ref_gap"):
+                        awaiting_clean_idr = True
+                        awaiting_idr_since = mono_now
+                        self._request_pli()
+                    elif awaiting_clean_idr:
+                        # Mantem o ultimo quadro integro congelado e reitera PLI autenticado ate chegar IDR limpo
+                        self._request_pli()
 
-                if not awaiting_clean_idr:
-                    if self.on_encoded_frame is not None:
-                        interval_frames += 1
-                        cumulative_frames += 1
-                        self.on_encoded_frame(
-                            ev["frame_bytes"],
-                            1920,
-                            1080,
-                            ev["tx_ts_us"],
-                            ev["is_keyframe"],
-                        )
-                    if self.decoder is not None:
-                        decoded_frames = self.decoder.decode_all(ev["frame_bytes"])
-                        if getattr(self.decoder, "last_decode_corrupted", False):
-                            awaiting_clean_idr = True
-                            awaiting_idr_since = mono_now
-                            self._request_pli()
-                        elif decoded_frames:
-                            if self.on_encoded_frame is None:
-                                interval_frames += len(decoded_frames)
-                                cumulative_frames += len(decoded_frames)
-                            if self.on_frame:
-                                for f in decoded_frames:
-                                    self.on_frame(f)
+                    if not awaiting_clean_idr:
+                        if self.on_encoded_frame is not None:
+                            interval_frames += 1
+                            cumulative_frames += 1
+                            self.on_encoded_frame(
+                                ev["frame_bytes"],
+                                1920,
+                                1080,
+                                ev["tx_ts_us"],
+                                ev["is_keyframe"],
+                            )
+                        if self.decoder is not None:
+                            decoded_frames = self.decoder.decode_all(ev["frame_bytes"])
+                            if getattr(self.decoder, "last_decode_corrupted", False):
+                                awaiting_clean_idr = True
+                                awaiting_idr_since = mono_now
+                                self._request_pli()
+                            elif decoded_frames:
+                                if self.on_encoded_frame is None:
+                                    interval_frames += len(decoded_frames)
+                                    cumulative_frames += len(decoded_frames)
+                                if self.on_frame:
+                                    for f in decoded_frames:
+                                        self.on_frame(f)
+
+            if not self._running:
+                break
 
             now = time.perf_counter()
             if now - last_stat_time >= 0.5:

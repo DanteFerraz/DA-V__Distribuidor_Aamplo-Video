@@ -13,6 +13,7 @@ FEC sistematico GF(2^8), controle de congestionamento SQP+Salsify, MicroPacer e 
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import select
 import socket
@@ -23,7 +24,8 @@ import numpy as np
 
 from src.dav.modules.capture.base import BaseCapturer
 from src.dav.modules.codec.encoder import VideoEncoder
-from src.dav.modules.remote_desktop.injector_base import ActiveInputLease
+from src.dav.modules.remote_desktop.host_cursor_probe import HostCursorProbe
+from src.dav.modules.remote_desktop.injector_base import ActiveInputLease, MonitorBounds
 from src.dav.modules.remote_desktop.protocol import (
     EvType,
     InputEventPacket,
@@ -159,6 +161,14 @@ class SenderWorker:
         self._last_pli_handled_mono: float = 0.0
         self._last_hb_sent_mono: float = 0.0
         self._last_rekey_check_mono: float = 0.0
+        self._last_cursor_probe_mono: float = 0.0
+        self._cursor_probe = HostCursorProbe(
+            monitor_bounds=MonitorBounds(
+                width=int(getattr(capturer, "width", 1920) or 1920),
+                height=int(getattr(capturer, "height", 1080) or 1080),
+            ),
+            debounce_ticks=2,
+        )
         self.target_ip = canonicalize_ip(target_ip) if target_ip else ""
         self.target_port = target_port
         self._target_ep: Optional[Tuple[str, int]] = (
@@ -1123,8 +1133,14 @@ class SenderWorker:
                         if entry["dp"].pake.confirmed:
                             for rf in entry["ws_agent"].channel.poll_retransmits(now_mono=now_m):
                                 entry["dp"].send_workspace_datagram(rf)
-                    # Heartbeat AEAD leve a cada 1.5s + verificacao de rekey periodica + retry handshakes
+                    # Heartbeat AEAD leve a cada 1.5s + sonda cursor FPS 40ms + rekey + retry handshakes
                     self._tick_pending_handshakes(now_m)
+                    if (now_m - self._last_cursor_probe_mono) >= 0.040:
+                        self._last_cursor_probe_mono = now_m
+                        if self._active_peer_count() > 0:
+                            changed_locked = self._cursor_probe.poll()
+                            if changed_locked is not None:
+                                self._broadcast_host_cursor_state(changed_locked)
                     if (now_m - self._last_hb_sent_mono) >= 1.5:
                         self._last_hb_sent_mono = now_m
                         if self.dp.pake.confirmed:
@@ -1191,13 +1207,26 @@ class SenderWorker:
                         },
                     )
 
+    def _broadcast_host_cursor_state(self, fps_locked: bool) -> None:
+        payload = json.dumps({"fps_cursor_locked": bool(fps_locked)}, separators=(",", ":")).encode("utf-8")
+        if self.dp.pake.confirmed and self._primary_approved and self.security_gate.permissions.allow_mouse:
+            wf = self.workspace_agent.channel.send_unreliable(WsMsgType.HOST_CURSOR_STATE, payload)
+            self.dp.send_workspace_datagram(wf)
+        for entry in list(self._extra_peers.values()):
+            if entry["dp"].pake.confirmed and entry.get("approved") and entry["gate"].permissions.allow_mouse:
+                wf = entry["ws_agent"].channel.send_unreliable(WsMsgType.HOST_CURSOR_STATE, payload)
+                entry["dp"].send_workspace_datagram(wf)
+
     def _maybe_coordinate_multipeer_bitrate(self) -> None:
         now = time.monotonic()
         if (now - self._last_bitrate_coord_mono) < 0.25:
             return
         self._last_bitrate_coord_mono = now
         peer_states: List[Dict[str, object]] = []
+        any_congested = False
         if self.dp.pake.confirmed and self._primary_approved:
+            if self.dp.sqp.loss_rate >= 0.02 or self.dp.sqp.owd_gradient_ms >= 8.0:
+                any_congested = True
             peer_states.append({
                 "estimated_bps": self.dp.sqp.estimated_bps,
                 "is_lan": (self._primary_route_kind == "direct" and is_lan_address(self.target_ip)),
@@ -1207,19 +1236,23 @@ class SenderWorker:
         for ex in list(self._extra_peers.values()):
             if ex["dp"].pake.confirmed and ex.get("approved"):
                 rk = str(ex.get("route_kind") or "direct")
+                if ex["dp"].sqp.loss_rate >= 0.02 or ex["dp"].sqp.owd_gradient_ms >= 8.0:
+                    any_congested = True
                 peer_states.append({
                     "estimated_bps": ex["dp"].sqp.estimated_bps,
                     "is_lan": (rk == "direct" and is_lan_address(ex["addr"][0])),
                     "is_relay": rk != "direct",
                     "loss_rate": ex["dp"].sqp.loss_rate,
                 })
-        if len(peer_states) >= 2 or any(bool(s["is_relay"]) for s in peer_states):
+        if len(peer_states) >= 2 or any(bool(s["is_relay"]) for s in peer_states) or any_congested:
             target_kbps = self._bitrate_coord.compute_target_kbps(
                 peer_states,
                 configured_kbps=self._configured_bitrate_kbps,
             )
             if hasattr(self.encoder, "update_rate_budget"):
                 self.encoder.update_rate_budget(target_kbps)
+        elif len(peer_states) == 1 and hasattr(self.encoder, "update_rate_budget") and getattr(self.encoder, "bitrate_kbps", self._configured_bitrate_kbps) < self._configured_bitrate_kbps:
+            self.encoder.update_rate_budget(self._configured_bitrate_kbps)
 
     def _tick_pending_handshakes(self, now_mono: float) -> None:
         if not self._pending_handshakes:

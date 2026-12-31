@@ -160,6 +160,7 @@ class SettingsSheet(BaseOverlaySheet):
     hud_mode_changed = Signal(str)
     clean_view_toggled = Signal(bool)
     hide_local_cursor_toggled = Signal(bool)
+    auto_fps_mouse_toggled = Signal(bool)
     audio_rx_toggled = Signal(bool)
     audio_tx_toggled = Signal(bool)
     fullscreen_requested = Signal()
@@ -278,6 +279,13 @@ class SettingsSheet(BaseOverlaySheet):
         self.chk_hide_local_cursor.setChecked(True)
         self.chk_hide_local_cursor.toggled.connect(self.hide_local_cursor_toggled.emit)
         disp_lay.addWidget(self.chk_hide_local_cursor)
+
+        self.chk_auto_fps_mouse = QCheckBox(
+            "Mouse FPS 360° automático em jogos 3D (Ctrl+Alt+M alterna ou libera cursor)"
+        )
+        self.chk_auto_fps_mouse.setChecked(True)
+        self.chk_auto_fps_mouse.toggled.connect(self.auto_fps_mouse_toggled.emit)
+        disp_lay.addWidget(self.chk_auto_fps_mouse)
 
         self.chk_clean_view = QCheckBox(
             "Modo Visão Limpa — ocultar toda a interface sobre o vídeo (Ctrl+Alt+H)"

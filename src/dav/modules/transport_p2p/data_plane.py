@@ -695,14 +695,27 @@ class DataPlaneSender:
                 )
             self.fec_shards_sent += len(parity_payloads)
 
+        congested = (self.sqp.loss_rate >= 0.015) or (self.sqp.owd_gradient_ms >= 5.0)
         heavy_loss_congested = (self.sqp.loss_rate >= 0.08) and (self.sqp.owd_gradient_ms >= 15.0)
-        eff_max_span = 0.005 if (is_keyframe and heavy_loss_congested and k_data >= 30) else 0.002
+        large_burst = is_keyframe or (k_data >= 28)
+        use_cut_through = (not large_burst) and (not congested)
+        if large_burst:
+            eff_max_span = min(0.0045, max(0.0020, k_data * 0.000028))
+            if is_keyframe and heavy_loss_congested and k_data >= 30:
+                eff_max_span = 0.0055
+        else:
+            eff_max_span = 0.0020
+        eff_pacing_bps = (
+            max(self.sqp.min_bps, self.sqp.estimated_bps * 1.08)
+            if congested
+            else max(self.sqp.min_bps, self.sqp.estimated_bps * 1.45, 65_000_000.0)
+        )
         bytes_sent = self.pacer.send_frame_paced(
             datagrams=datagrams,
-            pacing_bps=max(self.sqp.min_bps, self.sqp.estimated_bps * 1.08),
+            pacing_bps=eff_pacing_bps,
             frame_interval_sec=frame_interval_sec,
             stop_check=stop_check,
-            cut_through=not heavy_loss_congested,
+            cut_through=use_cut_through,
             max_span_sec=eff_max_span,
         )
         self.sqp.record_frame_sent(frame_id, bytes_sent)

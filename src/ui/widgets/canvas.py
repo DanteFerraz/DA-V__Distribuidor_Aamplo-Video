@@ -12,9 +12,10 @@ from collections import deque
 from typing import Optional, Tuple
 
 from src.ui.qt_compat import (
-    QWidget, QPainter, QImage, QColor, QCursor, QFont, QFontMetrics, QRect,
+    QWidget, QPainter, QImage, QColor, QCursor, QFont, QFontMetrics, QPoint, QRect,
     QBrush, QPen, QLinearGradient, Qt, QTimer, Signal
 )
+from src.ui.raw_mouse_capture import AnchorWarpController, Win32RawMouseGrabber
 from src.ui.theme import Theme
 from src.dav.modules.remote_desktop.keymap import qt_key_to_hid
 from src.dav.modules.remote_desktop.protocol import (
@@ -59,7 +60,14 @@ class VideoCanvasWidget(QWidget):
         self.host_allows_mouse = False
         self.host_allows_gamepad = False
         self.host_allows_files = False
-        self.relative_mouse_mode = False
+        self.auto_fps_mouse_enabled = True
+        self.host_fps_cursor_locked = False
+        self._manual_relative_mode = False
+        self._manual_relative_override: Optional[bool] = None
+        self._pointer_lock_active = False
+        self._fps_lock_hint_shown = False
+        self._raw_mouse = Win32RawMouseGrabber()
+        self._anchor_warp = AnchorWarpController()
         self.hide_local_cursor_when_interactive = True
         self._overlay_blocking_cursor = False
         self._local_cursor_hidden = False
@@ -119,8 +127,14 @@ class VideoCanvasWidget(QWidget):
         if _probe_send is not None:
             _probe_send("render", _t_render_start, time.perf_counter(), frames)
 
+    def _hud_dirty_rect(self) -> QRect:
+        if self.hud_mode == "full":
+            return QRect(12, 12, 328, 168)
+        pill_w = 278 if self.is_interactive_active else 240
+        return QRect(max(0, self.width() - pill_w - 20), 12, pill_w + 10, 36)
+
     def update_telemetry_only(self, fps: float, bitrate: float, latency: float, packets: int, frames: int):
-        """Update HUD telemetry without a new video frame."""
+        """Update HUD telemetry without forcing a redundant full-canvas 1080p repaint."""
         if not self._frame_times or (time.perf_counter() - self._frame_times[-1] > 0.5):
             self.fps = fps
         self.bitrate_mbps = bitrate
@@ -129,10 +143,12 @@ class VideoCanvasWidget(QWidget):
         self.frames_count = frames
         if packets > 0:
             self.is_connected = True
-        self.update()
+        if self.show_hud and self.is_connected:
+            self.update(self._hud_dirty_rect())
 
     def clear_display(self):
         """Resets canvas state upon disconnection."""
+        self.release_pointer_lock()
         self._move_timer.stop()
         self._clean_view_toast_timer.stop()
         self._clean_view_toast_text = ""
@@ -140,6 +156,10 @@ class VideoCanvasWidget(QWidget):
         self._last_cursor_pos = None
         self._pointer_inside_video = False
         self._last_pointer_widget_pos = None
+        self.host_fps_cursor_locked = False
+        self._manual_relative_mode = False
+        self._manual_relative_override = None
+        self._fps_lock_hint_shown = False
         self._kb_translator.reset()
         self.current_image = None
         self.is_connected = False
@@ -168,8 +188,168 @@ class VideoCanvasWidget(QWidget):
         self.hide_local_cursor_when_interactive = bool(enabled)
         self.sync_local_cursor()
 
+    @property
+    def relative_mouse_mode(self) -> bool:
+        if self._manual_relative_override is not None:
+            return bool(self._manual_relative_override)
+        return bool(self._manual_relative_mode or (self.auto_fps_mouse_enabled and self.host_fps_cursor_locked))
+
+    @relative_mouse_mode.setter
+    def relative_mouse_mode(self, value: bool) -> None:
+        v = bool(value)
+        self._manual_relative_mode = v
+        if v:
+            self._manual_relative_override = True
+        elif self.host_fps_cursor_locked:
+            self._manual_relative_override = False
+        else:
+            self._manual_relative_override = None
+        self._last_cursor_pos = None
+        self.sync_pointer_lock()
+        self.update()
+
+    @property
+    def is_pointer_lock_active(self) -> bool:
+        return self._pointer_lock_active
+
+    def set_auto_fps_mouse(self, enabled: bool) -> None:
+        self.auto_fps_mouse_enabled = bool(enabled)
+        if not self.auto_fps_mouse_enabled and self._manual_relative_override is False:
+            self._manual_relative_override = None
+        self.sync_pointer_lock()
+        self.update()
+
+    def set_host_fps_cursor_locked(self, locked: bool) -> None:
+        new_val = bool(locked)
+        if new_val == self.host_fps_cursor_locked:
+            return
+        self.host_fps_cursor_locked = new_val
+        # Ao sair da camera 3D para um menu no Host, limpa eventual destravamento manual anterior
+        if not new_val and self._manual_relative_override is False:
+            self._manual_relative_override = None
+        self._last_cursor_pos = None
+        self.sync_pointer_lock()
+        self.update()
+
+    def toggle_relative_mouse_mode(self) -> bool:
+        """Alterna modo Mouse FPS 360 (Ctrl+Alt+M): libera imediatamente se preso, ou ativa se solto."""
+        new_state = not self.relative_mouse_mode
+        self.relative_mouse_mode = new_state
+        if new_state:
+            self.show_transient_hint("Mouse FPS 360 ativo · Ctrl+Alt+M para liberar cursor", duration_ms=1800)
+        else:
+            self.show_transient_hint("Mouse FPS 360 liberado (cursor 1:1)", duration_ms=1400)
+        return new_state
+
+    def release_pointer_lock(self) -> None:
+        """Libera incondicionalmente ClipCursor, WM_INPUT e AnchorWarp."""
+        self._raw_mouse.release()
+        self._anchor_warp.deactivate()
+        if self._pointer_lock_active:
+            self._pointer_lock_active = False
+        self._last_cursor_pos = None
+
+    def _global_video_clip_rect(self) -> Tuple[int, int, int, int]:
+        vr = self.video_target_rect()
+        tl = self.mapToGlobal(vr.topLeft())
+        br = self.mapToGlobal(vr.bottomRight())
+        return (int(tl.x()), int(tl.y()), int(br.x()), int(br.y()))
+
+    def sync_pointer_lock(self) -> bool:
+        """Sincroniza confinamento 360 (Win32 WM_INPUT + ClipCursor ou Linux Anchor-Warp)."""
+        win = self.window()
+        win_active = bool(win is not None and win.isActiveWindow())
+        should_lock = bool(
+            self.is_mouse_interactive_active
+            and self.relative_mouse_mode
+            and self.hasFocus()
+            and win_active
+            and (not self._overlay_blocking_cursor)
+            and self.isVisible()
+        )
+        if not should_lock:
+            if self._pointer_lock_active or self._raw_mouse.is_active or self._anchor_warp.is_active:
+                self.release_pointer_lock()
+            self._move_timer.setInterval(4)
+            self.sync_local_cursor()
+            return False
+
+        self._move_timer.setInterval(2)
+        vr = self.video_target_rect()
+        cx, cy = vr.center().x(), vr.center().y()
+        clip_rc = self._global_video_clip_rect()
+
+        used_win32_raw = False
+        if self._raw_mouse.is_available and win is not None:
+            try:
+                hwnd = int(win.winId())
+                if self._raw_mouse.is_active:
+                    self._raw_mouse.update_clip_rect(clip_rc)
+                    used_win32_raw = True
+                else:
+                    used_win32_raw = self._raw_mouse.acquire(hwnd=hwnd, clip_rect=clip_rc)
+            except Exception:
+                used_win32_raw = False
+
+        if used_win32_raw:
+            self._anchor_warp.deactivate()
+        else:
+            if not self._anchor_warp.is_active:
+                self._anchor_warp.activate(float(cx), float(cy))
+                self._warp_cursor_to_local(cx, cy)
+            else:
+                self._anchor_warp.update_anchor(float(cx), float(cy))
+
+        was_locked = self._pointer_lock_active
+        self._pointer_lock_active = True
+        if not was_locked and not self._fps_lock_hint_shown:
+            self._fps_lock_hint_shown = True
+            self.show_transient_hint("Mouse FPS 360 ativo · Ctrl+Alt+M para liberar cursor", duration_ms=1800)
+        self.sync_local_cursor()
+        return True
+
+    def _warp_cursor_to_local(self, lx: int, ly: int) -> None:
+        try:
+            g_pt = self.mapToGlobal(QPoint(int(lx), int(ly)))
+            QCursor.setPos(g_pt)
+        except Exception:
+            pass
+
+    def _queue_relative_delta(self, dx: int, dy: int, b_mask: int, m_mask: int) -> None:
+        if dx == 0 and dy == 0 or not self.is_mouse_interactive_active:
+            return
+        if self._pending_move is not None:
+            dx += self._pending_move[0]
+            dy += self._pending_move[1]
+        self._pending_move = (int(dx), int(dy), int(b_mask), int(m_mask))
+        now = time.perf_counter()
+        min_gap = 0.002 if self.relative_mouse_mode else 0.004
+        if (now - self._last_move_sent_mono) >= min_gap:
+            self._move_timer.stop()
+            self._flush_coalesced_move()
+        elif not self._move_timer.isActive():
+            self._move_timer.start()
+
+    def handle_win32_raw_input_msg(self, message_ptr: int) -> bool:
+        """Processa `WM_INPUT` encaminhado pela janela principal no Windows (deltas hardware 1:1)."""
+        if not self._pointer_lock_active or not self._raw_mouse.is_active:
+            return False
+        delta = self._raw_mouse.parse_native_message(message_ptr)
+        if delta is None:
+            return False
+        dx, dy = delta
+        try:
+            from src.ui.qt_compat import QApplication
+            b_mask = self._extract_buttons_mask(QApplication.mouseButtons())
+            m_mask = self._extract_modifiers_mask(QApplication.keyboardModifiers())
+        except Exception:
+            b_mask, m_mask = 0, 0
+        self._queue_relative_delta(dx, dy, b_mask, m_mask)
+        return True
+
     def set_overlay_blocking_cursor(self, blocked: bool) -> None:
         self._overlay_blocking_cursor = bool(blocked)
+        self.sync_pointer_lock()
         self.sync_local_cursor()
 
     @property
@@ -446,7 +626,17 @@ class VideoCanvasWidget(QWidget):
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
+        self.sync_pointer_lock()
         self.sync_local_cursor()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._pointer_lock_active:
+            self.sync_pointer_lock()
+
+    def hideEvent(self, event):
+        self.release_pointer_lock()
+        super().hideEvent(event)
 
     def mouseMoveEvent(self, event):
         pos = event.position() if hasattr(event, "position") else event.pos()
@@ -459,23 +649,36 @@ class VideoCanvasWidget(QWidget):
         m_mask = self._extract_modifiers_mask(event.modifiers())
 
         if self.relative_mouse_mode:
+            # No Windows com Raw Input WM_INPUT ativo, deltas brutos ja chegam por handle_win32_raw_input_msg
+            if self._pointer_lock_active and self._raw_mouse.is_active:
+                event.accept()
+                return
+            # No Linux / fallback sem WM_INPUT: usa ancora fixa central + re-centramento sem eco
+            if self._pointer_lock_active and self._anchor_warp.is_active:
+                res = self._anchor_warp.process_move(wx, wy)
+                if res is not None:
+                    dx, dy, need_recenter = res
+                    if need_recenter:
+                        ax, ay = self._anchor_warp.anchor
+                        self._warp_cursor_to_local(int(round(ax)), int(round(ay)))
+                    if dx != 0 or dy != 0:
+                        self._queue_relative_delta(dx, dy, b_mask, m_mask)
+                event.accept()
+                return
             if self._last_cursor_pos is None:
                 self._last_cursor_pos = (wx, wy)
                 return
             dx = int(round(wx - self._last_cursor_pos[0]))
             dy = int(round(wy - self._last_cursor_pos[1]))
             self._last_cursor_pos = (wx, wy)
-            if dx == 0 and dy == 0:
-                return
-            if self._pending_move is not None:
-                dx += self._pending_move[0]
-                dy += self._pending_move[1]
-            self._pending_move = (dx, dy, b_mask, m_mask)
-        else:
-            mapped = self.map_widget_pos_to_norm(wx, wy)
-            if mapped is None:
-                return
-            self._pending_move = (mapped[0], mapped[1], b_mask, m_mask)
+            self._queue_relative_delta(dx, dy, b_mask, m_mask)
+            event.accept()
+            return
+
+        mapped = self.map_widget_pos_to_norm(wx, wy)
+        if mapped is None:
+            return
+        self._pending_move = (mapped[0], mapped[1], b_mask, m_mask)
 
         now = time.perf_counter()
         if (now - self._last_move_sent_mono) >= 0.004:
@@ -571,9 +774,7 @@ class VideoCanvasWidget(QWidget):
 
         # Atalhos locais que funcionam mesmo durante controle remoto
         if ctrl_alt and key == Qt.Key.Key_M:
-            self.relative_mouse_mode = not self.relative_mouse_mode
-            self._last_cursor_pos = None
-            self.update()
+            self.toggle_relative_mouse_mode()
             event.accept()
             return
         if ctrl_alt and key == Qt.Key.Key_F:
@@ -647,6 +848,7 @@ class VideoCanvasWidget(QWidget):
         super().inputMethodEvent(event)
 
     def focusOutEvent(self, event):
+        self.release_pointer_lock()
         self._kb_translator.reset()
         if self.is_connected and self.host_allows_input:
             self._emit_input(InputEventPacket(ev_type=EvType.RELEASE_ALL))
@@ -748,7 +950,7 @@ class VideoCanvasWidget(QWidget):
         painter.drawText(pill_rect.adjusted(75, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, f"· {shown_lat:3.1f} ms")
 
         badge_txt = (
-            "RELATIVO" if (self.is_interactive_active and self.relative_mouse_mode)
+            "FPS 360" if (self.is_interactive_active and self.relative_mouse_mode)
             else ("INTERATIVO" if self.is_interactive_active else "PAKE AEAD")
         )
         painter.setPen(QColor("#86efac") if self.is_interactive_active else QColor(Theme.SYS["text_accent"]))

@@ -37,6 +37,7 @@ EVENT_AUTH_REJECTED = "security.auth_rejected"
 EVENT_UNATTENDED_PEER_CONNECTED = "remote.unattended_peer_connected"
 EVENT_PEER_DISCONNECTED = "remote.peer_disconnected"
 EVENT_PEER_ROSTER_CHANGED = "remote.peer_roster_changed"
+EVENT_HOST_CURSOR_STATE = "remote.host_cursor_state"
 
 
 @runtime_checkable
