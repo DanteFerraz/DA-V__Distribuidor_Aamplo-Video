@@ -708,9 +708,9 @@ class RendezvousUdpGateway(asyncio.DatagramProtocol):
 
 
 class DavRendezvousServer:
-    """Servidor HTTP/SSE/WS-Relay Dual-Stack v3.7.0 acoplado ao RendezvousUdpGateway."""
+    """Servidor HTTP/SSE/WS-Relay Dual-Stack v3.7.1 acoplado ao RendezvousUdpGateway."""
 
-    VERSION = "3.7.0"
+    VERSION = "3.7.1"
 
     def __init__(
         self,
@@ -1447,11 +1447,16 @@ class DavRendezvousServer:
                     else:
                         raw_pin = str(body_json.get("pin") or headers.get("x-dav-pin") or "").strip()
                         clean_pin = raw_pin.replace("-", "").replace(" ", "")
+                        req_ver = str(body_json.get("client_version") or hdr_proto_ver or "").strip()
                         record = self.sessions.get(clean_pin)
                         if record is None:
                             self._record_resolve_failure(eff_client_ip)
                             status_code = 404
                             resp_data = {"available": False}
+                        elif record.mode == "unattended" and req_ver and not _is_v54_or_newer(req_ver):
+                            self.total_upgrade_required_426 += 1
+                            status_code = 426
+                            resp_data = {"error": "Acesso nao supervisionado exige cliente DA-V >= 5.4.0"}
                         else:
                             resp_data = {
                                 "available": True,
@@ -1460,6 +1465,8 @@ class DavRendezvousServer:
                                 "requires_auth": True,
                                 "min_proto": "5.4" if record.mode == "unattended" else "5.3",
                             }
+                            if record.mode == "unattended" and record.auth_salt:
+                                resp_data["auth_salt"] = record.auth_salt
 
                 # ── 2c. Notificacao Imediata de Desconexao (POST /p2p/peer_bye) ──
                 elif method == "POST" and (raw_path == "/p2p/peer_bye" or raw_path.endswith("/peer_bye")):

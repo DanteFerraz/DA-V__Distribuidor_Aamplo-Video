@@ -25,6 +25,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 from src.dav.kernel.contracts import (
+    EVENT_AUTH_REJECTED,
     EVENT_CLIENT_KEYBOARD_PROFILE,
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
@@ -148,6 +149,7 @@ class DavMainWindow(QMainWindow):
     client_kb_profile_signal = Signal(dict)
     peer_approval_signal = Signal(dict)
     security_lockout_signal = Signal(dict)
+    auth_rejected_signal = Signal(str)
     unattended_peer_connected_signal = Signal(dict)
     peer_disconnected_signal = Signal(dict)
     peer_roster_signal = Signal(list)
@@ -249,6 +251,10 @@ class DavMainWindow(QMainWindow):
         self._conn_hint_timer.setSingleShot(True)
         self._conn_hint_timer.timeout.connect(self._on_conn_wait_timeout)
 
+        self._unattended_wake_timeout_timer = QTimer(self)
+        self._unattended_wake_timeout_timer.setSingleShot(True)
+        self._unattended_wake_timeout_timer.timeout.connect(self._on_unattended_wake_timeout)
+
         self.engine: StreamEngineService = self.kernel.get_service("stream_engine") or StreamEngineService()
         self.bridge = EngineBridge()
         self.bridge.frame_ready.connect(self._on_frame_rendered)
@@ -291,6 +297,7 @@ class DavMainWindow(QMainWindow):
         self.client_kb_profile_signal.connect(self._on_client_kb_profile_event)
         self.peer_approval_signal.connect(self._on_peer_approval_request)
         self.security_lockout_signal.connect(self._on_security_lockout)
+        self.auth_rejected_signal.connect(self._on_auth_rejected)
         self.unattended_peer_connected_signal.connect(self._on_unattended_peer_connected)
         self.peer_disconnected_signal.connect(self._on_peer_disconnected_event)
         self.peer_roster_signal.connect(self._on_peer_roster_event)
@@ -308,6 +315,10 @@ class DavMainWindow(QMainWindow):
         self.engine.bus.subscribe(EVENT_CLIENT_KEYBOARD_PROFILE, lambda p: self.client_kb_profile_signal.emit(dict(p or {})))
         self.engine.bus.subscribe(EVENT_PEER_APPROVAL_REQUEST, lambda req: self.peer_approval_signal.emit(dict(req or {})))
         self.engine.bus.subscribe(EVENT_SECURITY_LOCKOUT, lambda info: self.security_lockout_signal.emit(dict(info or {})))
+        self.engine.bus.subscribe(
+            EVENT_AUTH_REJECTED,
+            lambda reason: self.auth_rejected_signal.emit(str(reason or "auth_failed")),
+        )
         self.engine.bus.subscribe(
             EVENT_UNATTENDED_PEER_CONNECTED,
             lambda info: self.unattended_peer_connected_signal.emit(dict(info or {})),
@@ -1131,6 +1142,7 @@ class DavMainWindow(QMainWindow):
 
     def _stop_active_unattended_engine_only(self) -> None:
         """Encerra apenas o subprocesso DAV-Sender-Engine ativo sem derrubar o PresenceAgent."""
+        self._unattended_wake_timeout_timer.stop()
         self._sender_session_epoch += 1
         self._active_peer_endpoint = None
         if self._active_p2p_client:
@@ -1242,6 +1254,8 @@ class DavMainWindow(QMainWindow):
                     my_public_ip=str(my_pub_ip) if my_pub_ip else None,
                     relay_info=relay_info if isinstance(relay_info, dict) else None,
                 )
+                if self._approved_peer_count == 0:
+                    self._unattended_wake_timeout_timer.start(25000)
             return
 
         secret = self.unattended_store.load_unattended_secret()
@@ -1268,6 +1282,21 @@ class DavMainWindow(QMainWindow):
         )
         if not ok and self._presence_agent is not None:
             self._presence_agent.resume_socket_ownership()
+        elif ok:
+            self._unattended_wake_timeout_timer.start(25000)
+
+    def _on_unattended_wake_timeout(self) -> None:
+        if self._is_closing:
+            return
+        if self.is_sending and self._unattended_session_active and self._approved_peer_count == 0:
+            if self._presence_agent is not None and self._presence_agent.is_running:
+                self._stop_active_unattended_engine_only()
+                self._presence_agent.resume_socket_ownership()
+                self._append_log(
+                    "INFO",
+                    "[Presenca Passiva] Nenhum cliente concluiu autenticacao PAKE em 25s. "
+                    "Retornando ao modo passivo (0% GPU).",
+                )
 
     @Slot(dict)
     def _on_presence_peer_bye(self, evt: dict) -> None:
@@ -1292,6 +1321,7 @@ class DavMainWindow(QMainWindow):
     def _on_unattended_peer_connected(self, info: dict):
         if self._is_closing or not self.is_sending:
             return
+        self._unattended_wake_timeout_timer.stop()
         peer_name = str(info.get("node_name") or info.get("peer_id") or "Usuario Remoto")
         active_peers = int(info.get("active_peers") or (self._approved_peer_count + 1))
         self._approved_peer_count = active_peers
@@ -1462,6 +1492,18 @@ class DavMainWindow(QMainWindow):
                 f"[Seguranca] Multiplas falhas de autenticacao PAKE de {src_ip}. "
                 "IP bloqueado por 5 minutos; sessoes ja autenticadas preservadas.",
             )
+
+    @Slot(str)
+    def _on_auth_rejected(self, reason: str):
+        if self._is_closing or not self.is_receiving:
+            return
+        if reason == "locked_out":
+            msg = "Acesso temporariamente bloqueado pelo Host (5 min) após múltiplas tentativas incorretas."
+        else:
+            msg = "Falha na autenticação: senha ou PIN incorreto. Verifique e tente novamente."
+        self._toggle_receiver()
+        self._append_log("WARN", f"[Seguranca] {msg}")
+        self._fail_receiver(msg)
 
     @Slot(list)
     def _on_peer_roster_event(self, roster: list):
@@ -2269,9 +2311,39 @@ class DavMainWindow(QMainWindow):
         p2p_for_bye: Optional[P2PChannelClient] = None
 
         if not target_ip:
-            self._append_log("INFO", f"[P2P] Alocando socket UDP e consultando STUN RFC 5389 para o PIN '{pin}'...")
             p2p = P2PChannelClient()
             p2p_for_bye = p2p
+            pre_pwd: Optional[str] = None
+            pre_auth_salt_hex: str = ""
+
+            # Consulta passiva (POST /p2p/presence) antes de acordar o Host: coleta a senha
+            # enquanto o Host permanece em 0% GPU, evitando fallback prematuro de Relay e fila de SYN2.
+            pres = p2p.check_host_availability(clean_pin, timeout=3.0)
+            if pres.get("upgrade_required"):
+                msg = "Este host exige DA-V versao 5.4.0 ou superior."
+                self._append_log("WARN", f"[P2P] {msg}")
+                self._fail_receiver(msg)
+                return
+            if pres.get("rate_limited"):
+                msg = "Muitas tentativas de resolucao de PIN. Aguarde antes de tentar novamente."
+                self._append_log("WARN", f"[P2P] {msg}")
+                self._fail_receiver(msg)
+                return
+            if pres.get("available") and pres.get("mode") == "unattended" and pres.get("auth_salt"):
+                pre_auth_salt_hex = str(pres.get("auth_salt") or "")
+                pre_pwd = self._prompt_unattended_password(f"ID Fixo {pin}")
+                if pre_pwd is None:
+                    msg = "Conexao cancelada: senha de acesso nao informada."
+                    self._append_log("INFO", msg)
+                    self._fail_receiver(msg)
+                    return
+                auth_pin = derive_unattended_pake_key(
+                    pre_pwd,
+                    clean_pin,
+                    bytes.fromhex(pre_auth_salt_hex),
+                ).hex()
+
+            self._append_log("INFO", f"[P2P] Alocando socket UDP e consultando STUN RFC 5389 para o PIN '{pin}'...")
             recv_ep = self.engine.prepare_receiver_socket(
                 port, rendezvous_host=p2p.rendezvous_host, stun_port=p2p.stun_port
             )
@@ -2306,18 +2378,26 @@ class DavMainWindow(QMainWindow):
                 res_mode = str(res.get("mode") or peer_info.get("mode") or "ephemeral")
                 auth_salt_hex = str(res.get("auth_salt") or "")
                 if res_mode == "unattended" and auth_salt_hex:
-                    pwd = self._prompt_unattended_password(f"ID Fixo {pin}")
-                    if pwd is None:
-                        self.engine._close_prepared_recv_sock()
-                        msg = "Conexao cancelada: senha de acesso nao informada."
-                        self._append_log("INFO", msg)
-                        self._fail_receiver(msg)
-                        return
-                    auth_pin = derive_unattended_pake_key(
-                        pwd,
-                        clean_pin,
-                        bytes.fromhex(auth_salt_hex),
-                    ).hex()
+                    if pre_pwd is not None:
+                        if auth_salt_hex != pre_auth_salt_hex:
+                            auth_pin = derive_unattended_pake_key(
+                                pre_pwd,
+                                clean_pin,
+                                bytes.fromhex(auth_salt_hex),
+                            ).hex()
+                    else:
+                        pwd = self._prompt_unattended_password(f"ID Fixo {pin}")
+                        if pwd is None:
+                            self.engine._close_prepared_recv_sock()
+                            msg = "Conexao cancelada: senha de acesso nao informada."
+                            self._append_log("INFO", msg)
+                            self._fail_receiver(msg)
+                            return
+                        auth_pin = derive_unattended_pake_key(
+                            pwd,
+                            clean_pin,
+                            bytes.fromhex(auth_salt_hex),
+                        ).hex()
                 self._append_log(
                     "SUCCESS",
                     f"[P2P] PIN '{pin}' pareado com '{peer_name}' "
@@ -2458,6 +2538,15 @@ class DavMainWindow(QMainWindow):
     # ------------------------------------------------------------------------
     def _toggle_sender(self):
         if self.is_sending:
+            if self._unattended_session_active and self._presence_agent is not None and self._presence_agent.is_running:
+                self._stop_active_unattended_engine_only()
+                self._presence_agent.resume_socket_ownership()
+                self._append_log(
+                    "INFO",
+                    "Sessao nao supervisionada encerrada; retornando a presenca passiva (0% GPU).",
+                )
+                return
+            self._unattended_wake_timeout_timer.stop()
             self._sender_session_epoch += 1
             self._active_peer_endpoint = None
             if self._active_p2p_client:

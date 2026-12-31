@@ -27,9 +27,14 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from src.dav.modules.transport_p2p.crypto_pake import (
     MAGIC_PAKE_ACK,
     MAGIC_PAKE_COOKIE,
+    MAGIC_PAKE_REJECT,
     MAGIC_PAKE_SYN,
+    PAKE_REJECT_AUTH_FAILED,
+    PAKE_REJECT_LOCKED_OUT,
     PakeSession,
     StatelessCookieManager,
+    build_pake_reject,
+    parse_pake_reject,
 )
 from src.dav.modules.transport_p2p.dualstack import (
     DAV_RELAY_MTU,
@@ -406,10 +411,19 @@ class DataPlaneSender:
         Retorna (evento, payload_ou_resposta_opcional).
         """
         if pkt.startswith(MAGIC_PAKE_SYN) or pkt.startswith(MAGIC_PAKE_ACK):
+            # Ignora eco do proprio papel (ex.: auto-loopback VirtualBox) sem disparar lockout
+            if len(pkt) >= 17 and chr(pkt[16]) == self.pake.role:
+                return "ignored", None
+            p_nonce = pkt[17:33] if len(pkt) >= 33 else b""
             valid, reply_ack, newly_confirmed = self.pake.process_control(pkt)
             if not valid:
                 if self.pake.is_locked_out:
-                    return "pake_locked", None
+                    rej = build_pake_reject(p_nonce, PAKE_REJECT_LOCKED_OUT) if len(p_nonce) == 16 else None
+                    return "pake_locked", rej
+                if len(p_nonce) == 16 and (
+                    pkt.startswith(MAGIC_PAKE_ACK) or self.pake.has_failed_nonce(p_nonce)
+                ):
+                    return "pake_auth_failed", build_pake_reject(p_nonce, PAKE_REJECT_AUTH_FAILED)
                 return "ignored", None
             if newly_confirmed:
                 return "pake_confirmed", reply_ack
@@ -881,7 +895,19 @@ class DataPlaneReceiver:
             "workspace_payload": None,
             "heartbeat": False,
             "pake_cookie": None,
+            "reject_reason": "",
         }
+
+        if raw_pkt.startswith(MAGIC_PAKE_REJECT):
+            parsed_rej = parse_pake_reject(raw_pkt)
+            if parsed_rej is not None and not self.pake.confirmed:
+                r_nonce, r_code = parsed_rej
+                if hmac.compare_digest(r_nonce, self.pake.local_nonce):
+                    res["kind"] = "pake_rejected"
+                    res["reject_reason"] = (
+                        "locked_out" if r_code == PAKE_REJECT_LOCKED_OUT else "auth_failed"
+                    )
+            return res
 
         if raw_pkt.startswith(MAGIC_PAKE_COOKIE):
             parsed_ck = StatelessCookieManager.parse_cookie_challenge(raw_pkt)
@@ -900,6 +926,14 @@ class DataPlaneReceiver:
                 res["kind"] = "pake"
                 res["reply_pake"] = reply_ack
                 res["newly_confirmed"] = newly_confirmed
+            elif (
+                raw_pkt.startswith(MAGIC_PAKE_ACK)
+                and len(raw_pkt) == 81
+                and chr(raw_pkt[16]) != self.pake.role
+                and not self.pake.confirmed
+                and self.pake.has_failed_nonce(raw_pkt[17:33])
+            ):
+                res["kind"] = "pake_auth_mismatch"
             return res
 
         cipher = self.pake.cipher

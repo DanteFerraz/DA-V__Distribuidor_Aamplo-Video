@@ -43,6 +43,7 @@ from src.dav.modules.transport_p2p.blind_relay import (
     unwrap_relay_packet,
 )
 from src.dav.modules.transport_p2p.candidates import is_lan_address
+from src.dav.modules.transport_p2p.crypto_pake import MAGIC_PAKE_ACK
 from src.dav.modules.transport_p2p.data_plane import DataPlaneReceiver
 from src.dav.modules.transport_p2p.dualstack import (
     canonicalize_ip,
@@ -50,6 +51,7 @@ from src.dav.modules.transport_p2p.dualstack import (
     is_ipv6_address,
     is_overlay_address,
     normalize_recv_addr,
+    resolve_host_all_ips,
     sendto_dualstack,
 )
 from src.dav.modules.transport_p2p.http_tunnel_relay import HttpTunnelRelayClient
@@ -95,6 +97,7 @@ class ReceiverWorker:
         relay_canonical_host: str = "",
         relay_slot_id: int = 0,
         on_peer_bye_http: Optional[Callable[[], None]] = None,
+        on_auth_rejected: Optional[Callable[[str], None]] = None,
     ):
         self.sock = sock
         self.decoder = decoder
@@ -104,6 +107,7 @@ class ReceiverWorker:
         self.clean_pin = self.routing_pin
         self.candidates = list(candidates or [])
         self.relay_addr = (canonicalize_ip(relay_addr[0]), int(relay_addr[1])) if relay_addr else None
+        self._relay_resolved_ips = resolve_host_all_ips(self.relay_addr[0]) if self.relay_addr else frozenset()
         self.relay_token: str = str(relay_token or "").strip()
         self.relay_proto: int = 3 if int(relay_proto or 3) >= 3 else 2
         self.relay_slot_id: int = max(0, int(relay_slot_id or 0))
@@ -116,6 +120,8 @@ class ReceiverWorker:
             slot_id=self.relay_slot_id,
         )
         self._on_peer_bye_http = on_peer_bye_http
+        self.on_auth_rejected = on_auth_rejected
+        self._route_locked_emitted = False
         self.relay_http_base_url: Optional[str] = relay_http_base_url or (
             f"https://{format_url_host(self._relay_canonical_host)}"
             if self._relay_canonical_host
@@ -349,11 +355,21 @@ class ReceiverWorker:
             return False
         return self.workspace_agent.send_shell_input(command_text) is not None
 
+    def _is_udp_relay_addr(self, addr: Optional[Tuple[str, int]]) -> bool:
+        """Identifica datagramas oriundos do Blind Relay UDP comparando FQDN e todos os IPs A/AAAA resolvidos."""
+        if not self.relay_addr or not addr:
+            return False
+        if int(addr[1]) != int(self.relay_addr[1]):
+            return False
+        ip_c = canonicalize_ip(addr[0])
+        return ip_c == self.relay_addr[0] or ip_c in self._relay_resolved_ips
+
     def pair_peer(self, candidates: List[Tuple[str, int, str]], relay_info: Optional[Dict[str, Any]] = None) -> None:
         self.candidates = list(candidates)
         if relay_info and relay_info.get("host") and relay_info.get("port"):
             r_host = canonicalize_ip(str(relay_info["host"]))
             self.relay_addr = (r_host, int(relay_info["port"]))
+            self._relay_resolved_ips = resolve_host_all_ips(r_host)
             if relay_info.get("token"):
                 self.relay_token = str(relay_info["token"]).strip()
             if relay_info.get("proto"):
@@ -492,9 +508,21 @@ class ReceiverWorker:
         last_ws_housekeeping = 0.0
         last_input_hb = 0.0
         last_aead_hb = 0.0
+        first_bad_ack_mono = 0.0
+        bad_ack_count = 0
 
         while self._running:
             mono_now = time.monotonic()
+            # Fallback para Hosts sem DAV_P2P_REJ1 ou quando Receptor detecta MAC invalido primeiro no ACK2
+            if not self.dp.pake.confirmed and first_bad_ack_mono > 0.0 and (mono_now - first_bad_ack_mono) >= 1.2:
+                self._running = False
+                self._stop_http_relay()
+                if self.on_auth_rejected:
+                    try:
+                        self.on_auth_rejected("auth_failed")
+                    except Exception:
+                        pass
+                break
             # Envia copias redundantes de transicoes criticas (cliques/teclas) apos 2 ms
             while self._redundant_queue and mono_now >= self._redundant_queue[0][0]:
                 _, raw_24b = self._redundant_queue.popleft()
@@ -565,6 +593,7 @@ class ReceiverWorker:
                 self._start_http_relay_if_needed()
 
             from_http_relay = False
+            was_udp_relay = False
             if self._http_rx_queue:
                 raw_pkt = self._http_rx_queue.popleft()
                 addr = self.relay_addr or ("http-relay", 443)
@@ -590,13 +619,12 @@ class ReceiverWorker:
                 if unwrapped:
                     r_pin, _, payload = unwrapped
                     if r_pin in (self.routing_pin, self.routing_pin[:8]):
+                        was_udp_relay = True
                         if payload in (b"DAV_RLY_ACK", b"DAV_RLY_PEER_READY"):
                             if not self._punch_locked and self.relay_addr:
                                 self._use_relay = True
                                 self._punch_locked = True
                                 self._send_to_sender(self.dp.build_pake_syn())
-                                if self.on_route_locked:
-                                    self.on_route_locked(self.relay_addr[0], self.relay_addr[1], "Blind Relay UDP")
                             continue
                         raw_pkt = payload
 
@@ -605,18 +633,43 @@ class ReceiverWorker:
                     self._use_relay = True
                     self._punch_locked = True
                     self._send_to_sender(self.dp.build_pake_syn())
-                    if self.on_route_locked:
-                        self.on_route_locked(self.relay_addr[0], self.relay_addr[1], "Blind Relay UDP")
                 continue
 
             ev = self.dp.process_packet(raw_pkt)
             kind = ev["kind"]
 
+            if kind == "pake_rejected":
+                reason = str(ev.get("reject_reason") or "auth_failed")
+                self._running = False
+                self._stop_http_relay()
+                if self.on_auth_rejected:
+                    try:
+                        self.on_auth_rejected(reason)
+                    except Exception:
+                        pass
+                break
+
+            if kind == "pake_auth_mismatch":
+                if not self.dp.pake.confirmed:
+                    bad_ack_count += 1
+                    if first_bad_ack_mono == 0.0:
+                        first_bad_ack_mono = mono_now
+                    if bad_ack_count >= 2:
+                        self._running = False
+                        self._stop_http_relay()
+                        if self.on_auth_rejected:
+                            try:
+                                self.on_auth_rejected("auth_failed")
+                            except Exception:
+                                pass
+                        break
+                continue
+
             if kind == "pake_cookie":
                 if ev["reply_pake"] is not None:
                     if from_http_relay and self._http_relay is not None:
                         self._http_relay.send_datagram(ev["reply_pake"])
-                    elif self._use_relay and self.relay_addr:
+                    elif (was_udp_relay or self._use_relay) and self.relay_addr:
                         sendto_dualstack(
                             self.sock,
                             self._relay_framer.wrap(ev["reply_pake"]),
@@ -636,8 +689,9 @@ class ReceiverWorker:
                 continue
 
             if kind == "pake":
-                from_udp_relay = bool((not from_http_relay) and self.relay_addr and addr == self.relay_addr)
+                from_udp_relay = bool((not from_http_relay) and (was_udp_relay or self._is_udp_relay_addr(addr)))
                 from_any_relay = from_http_relay or from_udp_relay
+                route_switched = False
                 if not self._punch_locked or ((self._use_relay or self._use_http_relay) and not from_any_relay) or (
                     not from_any_relay
                     and self._sender_addr
@@ -655,27 +709,12 @@ class ReceiverWorker:
                         self._use_relay = False
                         self._stop_http_relay()
                     self._punch_locked = True
-                    if self._use_http_relay:
-                        mode_tag = (
-                            "Blind Relay WSS"
-                            if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
-                            else "Blind Relay HTTP"
-                        )
-                    elif self._use_relay:
-                        mode_tag = "Blind Relay UDP"
-                    elif is_lan_address(addr[0]):
-                        mode_tag = "LAN Direto"
-                    elif is_ipv6_address(addr[0]):
-                        mode_tag = "IPv6 P2P Direto"
-                    else:
-                        mode_tag = "WAN P2P Direto"
-                    if self.on_route_locked:
-                        self.on_route_locked(addr[0], addr[1], mode_tag)
+                    route_switched = True
 
                 if ev["reply_pake"] is not None:
                     if from_http_relay and self._http_relay is not None:
                         self._http_relay.send_datagram(ev["reply_pake"])
-                    elif self._use_relay and self.relay_addr:
+                    elif (from_udp_relay or self._use_relay) and self.relay_addr:
                         sendto_dualstack(
                             self.sock,
                             self._relay_framer.wrap(ev["reply_pake"]),
@@ -684,7 +723,31 @@ class ReceiverWorker:
                         )
                     else:
                         sendto_dualstack(self.sock, ev["reply_pake"], addr[0], addr[1])
+
                 if self.dp.pake.confirmed:
+                    first_bad_ack_mono = 0.0
+                    if (ev["newly_confirmed"] or route_switched or not self._route_locked_emitted) and self.on_route_locked:
+                        self._route_locked_emitted = True
+                        if self._use_http_relay:
+                            mode_tag = (
+                                "Blind Relay WSS"
+                                if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                                else "Blind Relay HTTP"
+                            )
+                            log_ep = self.relay_addr or addr
+                        elif self._use_relay:
+                            mode_tag = "Blind Relay UDP"
+                            log_ep = self.relay_addr or addr
+                        elif is_lan_address(addr[0]):
+                            mode_tag = "LAN Direto"
+                            log_ep = addr
+                        elif is_ipv6_address(addr[0]):
+                            mode_tag = "IPv6 P2P Direto"
+                            log_ep = addr
+                        else:
+                            mode_tag = "WAN P2P Direto"
+                            log_ep = addr
+                        self.on_route_locked(log_ep[0], log_ep[1], mode_tag)
                     self._maybe_send_client_kb_profile()
                 continue
 
@@ -695,7 +758,7 @@ class ReceiverWorker:
                 if from_http_relay:
                     self._use_http_relay = True
                     self._use_relay = False
-                elif self.relay_addr and addr == self.relay_addr:
+                elif was_udp_relay or self._is_udp_relay_addr(addr):
                     self._use_relay = True
                 else:
                     self._sender_addr = addr

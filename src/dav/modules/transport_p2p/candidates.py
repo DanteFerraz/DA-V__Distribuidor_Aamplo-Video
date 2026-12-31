@@ -66,7 +66,11 @@ def get_local_candidates() -> List[str]:
     return local_ips
 
 
-def build_peer_candidates(peer_info: Dict[str, object], my_public_ip: Optional[str] = None) -> List[Tuple[str, int, str]]:
+def build_peer_candidates(
+    peer_info: Dict[str, object],
+    my_public_ip: Optional[str] = None,
+    exclude_self_ips: bool = True,
+) -> List[Tuple[str, int, str]]:
     """
     Constroi a lista ordenada de candidatos (Overlay -> LAN -> IPv6 Global -> WAN IPv4 -> Port Prediction)
     para o processo de Hole-Punching concorrente Dual-Stack.
@@ -134,5 +138,19 @@ def build_peer_candidates(peer_info: Dict[str, object], my_public_ip: Optional[s
                 pred_port = peer_pub_port + delta
                 if 1024 <= pred_port <= 65535:
                     _add(peer_pub_ip, pred_port, "wan-predicted")
+
+    if exclude_self_ips and len(candidates) > 1:
+        own_ips: set[str] = set()
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_UNSPEC, socket.SOCK_DGRAM):
+                ip_c = canonicalize_ip(str(info[4][0]))
+                if ip_c and ip_c not in ("127.0.0.1", "::1", "0.0.0.0", "::") and not ip_c.startswith("127."):
+                    own_ips.add(ip_c)
+        except Exception:
+            pass
+        if own_ips:
+            filtered = [item for item in candidates if item[0] not in own_ips]
+            if filtered:
+                return filtered
 
     return candidates

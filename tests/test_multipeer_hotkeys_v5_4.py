@@ -141,7 +141,7 @@ def test_relay_v370_unicast_slots_udp_isolated_replay_and_ws_no_amplification():
         pytest.fail("Rendezvous server did not start in time")
 
     try:
-        assert health["version"] == "3.7.0"
+        assert health["version"].startswith("3.7.")
         assert health["relay_unicast_slots"] is True
 
         # Registra Sender
@@ -608,6 +608,12 @@ def test_preauth_syn2_cookie_antidos_and_pake_rate_limiter_on_extra_peers():
             assert bad_ack is not None
             c_sock.sendto(bad_ack, ("127.0.0.1", s_port))
             sw._poll_incoming_control()
+            # Consome a notificacao DAV_P2P_REJ1 emitida pelo Host para o ACK2 invalido
+            try:
+                rej_rsp, _ = c_sock.recvfrom(256)
+                assert rej_rsp.startswith(b"DAV_P2P_REJ1")
+            except socket.timeout:
+                pass
 
         assert sw._rate_limiter.is_blocked("127.0.0.1") is True
         assert any(e.get("ip") == "127.0.0.1" and e.get("has_active_peers") is True for e in lockout_events)

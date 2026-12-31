@@ -25,7 +25,7 @@ import struct
 import sys
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import FrozenSet, List, Optional, Tuple
 
 IPV4_DEFAULT_MTU = 1300
 IPV6_SAFE_MTU = 1150
@@ -34,6 +34,10 @@ DAV_RELAY_MTU = 1150
 _NAT64_CACHE_LOCK = threading.Lock()
 _NAT64_PREFIX_CACHE: Optional[Tuple[Optional[bytes], float]] = None
 _NAT64_CACHE_TTL = 120.0
+
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_IPS_CACHE: dict[str, Tuple[Tuple[List[str], List[str]], float]] = {}
+_DNS_CACHE_TTL = 60.0
 
 
 def disable_win_udp_connreset(sock: socket.socket) -> None:
@@ -344,23 +348,64 @@ def format_sendto_addr(sock: socket.socket, host_or_ip: str, port: int) -> Optio
                     scope_id = 0
         return (str(ip_obj), p_int, 0, scope_id)
     except ValueError:
-        # Hostname DNS: resolve usando getaddrinfo respeitando familia do socket
-        try:
-            infos = socket.getaddrinfo(base, p_int, socket.AF_UNSPEC, socket.SOCK_DGRAM)
-            if is_v6_sock:
-                for fam, _, _, _, sockaddr in infos:
-                    if fam == socket.AF_INET6:
-                        return sockaddr
-                for fam, _, _, _, sockaddr in infos:
-                    if fam == socket.AF_INET:
-                        return (f"::ffff:{sockaddr[0]}", int(sockaddr[1]), 0, 0)
-            else:
-                for fam, _, _, _, sockaddr in infos:
-                    if fam == socket.AF_INET:
-                        return (str(sockaddr[0]), int(sockaddr[1]))
-        except OSError:
-            return None
+        # Hostname DNS: resolve usando cache TTL 60s respeitando familia do socket
+        v4_list, v6_list = _resolve_host_ip_lists(base)
+        if is_v6_sock:
+            if v6_list:
+                return (v6_list[0], p_int, 0, 0)
+            if v4_list:
+                return (f"::ffff:{v4_list[0]}", p_int, 0, 0)
+        else:
+            if v4_list:
+                return (v4_list[0], p_int)
     return None
+
+
+def _resolve_host_ip_lists(host: str, force_refresh: bool = False) -> Tuple[List[str], List[str]]:
+    """Resolve e armazena em cache (TTL 60s) todos os registros A (IPv4) e AAAA (IPv6) de `host`."""
+    clean = strip_ip_brackets(host)
+    if not clean:
+        return [], []
+    if is_valid_ip(clean):
+        ip_c = canonicalize_ip(clean)
+        return ([], [ip_c]) if is_ipv6_address(ip_c) else ([ip_c], [])
+
+    key = clean.lower()
+    now = time.monotonic()
+    if not force_refresh:
+        with _DNS_CACHE_LOCK:
+            cached = _DNS_IPS_CACHE.get(key)
+            if cached is not None and (now - cached[1]) < _DNS_CACHE_TTL:
+                return cached[0]
+
+    v4_list: List[str] = []
+    v6_list: List[str] = []
+    try:
+        infos = socket.getaddrinfo(clean, None, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+        for fam, _, _, _, sockaddr in infos:
+            ip_c = canonicalize_ip(str(sockaddr[0]))
+            if not ip_c:
+                continue
+            if fam == socket.AF_INET6 and is_ipv6_address(ip_c):
+                if ip_c not in v6_list:
+                    v6_list.append(ip_c)
+            elif ip_c not in v4_list:
+                v4_list.append(ip_c)
+    except OSError:
+        pass
+
+    result = (v4_list, v6_list)
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_IPS_CACHE) > 256:
+            _DNS_IPS_CACHE.clear()
+        _DNS_IPS_CACHE[key] = (result, now)
+    return result
+
+
+def resolve_host_all_ips(host: str, force_refresh: bool = False) -> FrozenSet[str]:
+    """Retorna o conjunto canonico de todos os IPs (IPv4 e IPv6) resolvidos para `host`."""
+    v4_list, v6_list = _resolve_host_ip_lists(host, force_refresh=force_refresh)
+    return frozenset(v4_list + v6_list)
 
 
 def sendto_dualstack(sock: socket.socket, data: bytes, host_or_ip: str, port: int) -> bool:

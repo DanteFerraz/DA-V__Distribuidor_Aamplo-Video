@@ -76,6 +76,7 @@ from src.dav.modules.transport_p2p.dualstack import (
     is_ipv6_address,
     is_overlay_address,
     normalize_recv_addr,
+    resolve_host_all_ips,
     sendto_dualstack,
 )
 from src.dav.modules.transport_p2p.http_tunnel_relay import HttpTunnelRelayClient
@@ -165,6 +166,7 @@ class SenderWorker:
         )
         self.candidates = list(candidates or [])
         self.relay_addr = (canonicalize_ip(relay_addr[0]), int(relay_addr[1])) if relay_addr else None
+        self._relay_resolved_ips = resolve_host_all_ips(self.relay_addr[0]) if self.relay_addr else frozenset()
         self.relay_token: str = str(relay_token or "").strip()
         self.relay_proto: int = 3 if int(relay_proto or 3) >= 3 else 2
         self._relay_canonical_host: str = ""
@@ -179,6 +181,10 @@ class SenderWorker:
         self._http_rx_queue: "collections.deque[bytes]" = collections.deque(maxlen=512)
         self._use_http_relay = False
         self._last_relay_bind = 0.0
+        self._primary_route_locked_emitted = False
+        self._failed_auth_pairs: "collections.OrderedDict[Tuple[str, bytes], float]" = collections.OrderedDict()
+        self._last_lockout_emit: Dict[str, float] = {}
+        self._last_reject_sent: Dict[Tuple[bytes, str], float] = {}
         self._pending_extra_cands: List[Tuple[str, int, str]] = []
         self._pending_extra_started: float = 0.0
         self.on_route_locked = on_route_locked
@@ -412,6 +418,75 @@ class SenderWorker:
                 return True
         return False
 
+    def _is_udp_relay_addr(self, addr: Optional[Tuple[str, int]]) -> bool:
+        """Identifica datagramas oriundos do Blind Relay UDP comparando FQDN e todos os IPs A/AAAA resolvidos."""
+        if not self.relay_addr or not addr:
+            return False
+        if int(addr[1]) != int(self.relay_addr[1]):
+            return False
+        ip_c = canonicalize_ip(addr[0])
+        return ip_c == self.relay_addr[0] or ip_c in self._relay_resolved_ips
+
+    def _record_pake_ip_failure(self, src_ip: str, p_nonce: bytes) -> bool:
+        if not src_ip:
+            return False
+        now_m = time.monotonic()
+        key = (src_ip, bytes(p_nonce[:16]))
+        prev_ts = self._failed_auth_pairs.get(key)
+        if prev_ts is not None and (now_m - prev_ts) <= 60.0:
+            return False
+        self._failed_auth_pairs[key] = now_m
+        self._failed_auth_pairs.move_to_end(key)
+        while len(self._failed_auth_pairs) > 128:
+            self._failed_auth_pairs.popitem(last=False)
+        return self._rate_limiter.record_failure(src_ip, now_mono=now_m)
+
+    def _emit_lockout_throttled(self, src_ip: str, peer_id: Optional[str] = None) -> None:
+        now_m = time.monotonic()
+        last_ts = self._last_lockout_emit.get(src_ip, 0.0)
+        if (now_m - last_ts) < 30.0:
+            return
+        self._last_lockout_emit[src_ip] = now_m
+        if len(self._last_lockout_emit) > 256:
+            self._last_lockout_emit.clear()
+        ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
+        audit_payload: Dict[str, Any] = {"ip": src_ip}
+        if peer_id:
+            audit_payload["peer_id"] = peer_id
+        SecurityAuditLog.record(ev_name, audit_payload)
+        self._emit_remote("security_lockout", {"ip": src_ip, "has_active_peers": self.has_any_confirmed_peer()})
+
+    def _send_pake_reject_throttled(
+        self,
+        rej_pkt: Optional[bytes],
+        p_nonce: bytes,
+        addr: Tuple[str, int],
+        from_http_relay: bool,
+        from_udp_relay: bool,
+        rx_slot_id: int,
+    ) -> None:
+        if not rej_pkt or len(p_nonce) != 16:
+            return
+        now_m = time.monotonic()
+        r_key = "ws" if from_http_relay else ("udp_rly" if from_udp_relay else f"dir:{addr[0]}")
+        tk = (p_nonce, r_key)
+        if (now_m - self._last_reject_sent.get(tk, 0.0)) < 0.5:
+            return
+        self._last_reject_sent[tk] = now_m
+        if len(self._last_reject_sent) > 256:
+            self._last_reject_sent.clear()
+        if from_http_relay and self._http_relay is not None:
+            self._http_relay.send_datagram(rej_pkt, target_slot_id=rx_slot_id)
+        elif from_udp_relay and self.relay_addr:
+            sendto_dualstack(
+                self.sock,
+                self._relay_framer.wrap(rej_pkt, target_slot_id=rx_slot_id),
+                self.relay_addr[0],
+                self.relay_addr[1],
+            )
+        else:
+            sendto_dualstack(self.sock, rej_pkt, addr[0], int(addr[1]))
+
     def _send_to_addr(self, pkt: bytes, addr: Optional[Tuple[str, int]], relay_slot_id: int = 0) -> None:
         if not addr:
             return
@@ -419,7 +494,7 @@ class SenderWorker:
             if self._http_relay is not None:
                 self._http_relay.send_datagram(pkt, target_slot_id=int(relay_slot_id or 0))
             return
-        if self.relay_addr and addr == self.relay_addr:
+        if self._is_udp_relay_addr(addr) and self.relay_addr:
             sendto_dualstack(
                 self.sock,
                 self._relay_framer.wrap(pkt, target_slot_id=int(relay_slot_id or 0)),
@@ -795,6 +870,7 @@ class SenderWorker:
         if relay_info and relay_info.get("host") and relay_info.get("port"):
             r_host = canonicalize_ip(str(relay_info["host"]))
             self.relay_addr = (r_host, int(relay_info["port"]))
+            self._relay_resolved_ips = resolve_host_all_ips(r_host)
             if relay_info.get("token"):
                 self.relay_token = str(relay_info["token"]).strip()
             if relay_info.get("proto"):
@@ -1240,13 +1316,13 @@ class SenderWorker:
         return cnt
 
     def _poll_incoming_control_unlocked(self) -> None:
-        incoming_batch: List[Tuple[bytes, Tuple[str, int], bool, int]] = []
+        incoming_batch: List[Tuple[bytes, Tuple[str, int], bool, bool, int]] = []
         while self._http_rx_queue:
             try:
                 hpkt = self._http_rx_queue.popleft()
                 rx_sid, inner_hpkt = unpack_ws_slot_frame(hpkt)
                 r_ep = self.relay_addr or ("http-relay", 443)
-                incoming_batch.append((inner_hpkt, r_ep, True, rx_sid))
+                incoming_batch.append((inner_hpkt, r_ep, True, False, rx_sid))
             except IndexError:
                 break
 
@@ -1257,18 +1333,19 @@ class SenderWorker:
                 break
             if raw_pkt:
                 addr = normalize_recv_addr(raw_addr)
-                rx_sid = 0
+                was_udp_relay = False
                 if raw_pkt.startswith(MAGIC_RLY3) or raw_pkt.startswith(MAGIC_RLY2) or raw_pkt.startswith(MAGIC_RLY):
                     unwrapped = unwrap_relay_packet(raw_pkt)
                     if unwrapped and unwrapped[0] in (self.routing_pin, self.routing_pin[:8]):
+                        was_udp_relay = True
                         raw_pkt = unwrapped[2]
                 rx_sid, raw_pkt = unpack_ws_slot_frame(raw_pkt)
-                incoming_batch.append((raw_pkt, addr, False, rx_sid))
+                incoming_batch.append((raw_pkt, addr, False, was_udp_relay, rx_sid))
 
-        for pkt, addr, from_http_relay, rx_slot_id in incoming_batch:
+        for pkt, addr, from_http_relay, was_udp_relay, rx_slot_id in incoming_batch:
             if not pkt:
                 continue
-            from_udp_relay = bool((not from_http_relay) and self.relay_addr and addr == self.relay_addr)
+            from_udp_relay = bool((not from_http_relay) and (was_udp_relay or self._is_udp_relay_addr(addr)))
             from_any_relay = from_http_relay or from_udp_relay
             if not from_any_relay and self._rate_limiter.is_blocked(addr[0]):
                 continue
@@ -1359,17 +1436,24 @@ class SenderWorker:
                         if ex_evt == "pake_locked":
                             if not from_any_relay:
                                 self._rate_limiter.block_ip(addr[0], duration_sec=300.0)
-                            ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
-                            SecurityAuditLog.record(ev_name, {"ip": addr[0], "peer_id": extra_entry["peer_id"]})
-                            self._emit_remote("security_lockout", {"ip": addr[0], "has_active_peers": self.has_any_confirmed_peer()})
+                            self._send_pake_reject_throttled(
+                                ex_reply, p_nonce, addr, from_http_relay, from_udp_relay, rx_slot_id
+                            )
+                            self._emit_lockout_throttled(addr[0], peer_id=extra_entry["peer_id"])
                             extra_entry["ws_agent"].close()
                             self._extra_peers.pop(p_nonce, None)
                             continue
+                        if ex_evt == "pake_auth_failed":
+                            self._send_pake_reject_throttled(
+                                ex_reply, p_nonce, addr, from_http_relay, from_udp_relay, rx_slot_id
+                            )
+                            if pkt.startswith(MAGIC_PAKE_ACK) and not from_any_relay:
+                                if self._record_pake_ip_failure(addr[0], p_nonce):
+                                    self._emit_lockout_throttled(addr[0], peer_id=extra_entry["peer_id"])
+                            continue
                         if ex_evt == "ignored" and pkt.startswith(MAGIC_PAKE_ACK) and not from_any_relay:
-                            if self._rate_limiter.record_failure(addr[0]):
-                                ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
-                                SecurityAuditLog.record(ev_name, {"ip": addr[0], "peer_id": extra_entry["peer_id"]})
-                                self._emit_remote("security_lockout", {"ip": addr[0], "has_active_peers": self.has_any_confirmed_peer()})
+                            if self._record_pake_ip_failure(addr[0], p_nonce):
+                                self._emit_lockout_throttled(addr[0], peer_id=extra_entry["peer_id"])
                             continue
                         if ex_reply is not None:
                             self._send_to_peer_entry(extra_entry, ex_reply)
@@ -1470,22 +1554,31 @@ class SenderWorker:
                 continue
 
             evt, reply_ack = self.dp.handle_incoming_packet(pkt)
+            in_p_nonce = pkt[17:33] if is_pake_pkt else b""
             if evt == "pake_locked":
                 if not from_any_relay:
                     self._rate_limiter.block_ip(addr[0], duration_sec=300.0)
-                ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
-                SecurityAuditLog.record(ev_name, {"ip": addr[0]})
-                self._emit_remote("security_lockout", {"ip": addr[0], "has_active_peers": self.has_any_confirmed_peer()})
+                self._send_pake_reject_throttled(
+                    reply_ack, in_p_nonce, addr, from_http_relay, from_udp_relay, rx_slot_id
+                )
+                self._emit_lockout_throttled(addr[0])
+                continue
+            if evt == "pake_auth_failed":
+                self._send_pake_reject_throttled(
+                    reply_ack, in_p_nonce, addr, from_http_relay, from_udp_relay, rx_slot_id
+                )
+                if pkt.startswith(MAGIC_PAKE_ACK) and not from_any_relay:
+                    if self._record_pake_ip_failure(addr[0], in_p_nonce):
+                        self._emit_lockout_throttled(addr[0])
                 continue
             if is_pake_pkt and evt == "ignored" and pkt.startswith(MAGIC_PAKE_ACK) and not from_any_relay:
-                if self._rate_limiter.record_failure(addr[0]):
-                    ev_name = "unattended_auth_failed" if self.auth_mode == "unattended" else "pake_lockout"
-                    SecurityAuditLog.record(ev_name, {"ip": addr[0]})
-                    self._emit_remote("security_lockout", {"ip": addr[0], "has_active_peers": self.has_any_confirmed_peer()})
+                if self._record_pake_ip_failure(addr[0], in_p_nonce):
+                    self._emit_lockout_throttled(addr[0])
                 continue
             if evt != "other":
                 self._primary_last_seen = time.monotonic()
             if evt in ("pake_confirmed", "pake_ack"):
+                route_switched = False
                 if not from_any_relay and (
                     not self._punch_locked
                     or self._use_relay
@@ -1502,14 +1595,7 @@ class SenderWorker:
                     self._stop_http_relay()
                     if self._primary_approved:
                         self._is_streaming_active = True
-                    if is_lan_address(new_ip):
-                        mode_tag = "LAN Direto"
-                    elif is_ipv6_address(new_ip):
-                        mode_tag = "IPv6 P2P Direto"
-                    else:
-                        mode_tag = "WAN P2P Direto"
-                    if self.on_route_locked:
-                        self.on_route_locked(new_ip, new_port, mode_tag)
+                    route_switched = True
                 elif from_http_relay and not self._punch_locked:
                     self._use_http_relay = True
                     self._use_relay = False
@@ -1520,6 +1606,7 @@ class SenderWorker:
                     self.dp.set_target_mtu_for_ip("", use_relay=True)
                     if self._primary_approved:
                         self._is_streaming_active = True
+                    route_switched = True
                 elif from_udp_relay and not self._punch_locked:
                     self._use_relay = True
                     self._punch_locked = True
@@ -1529,6 +1616,7 @@ class SenderWorker:
                     self.dp.set_target_mtu_for_ip("", use_relay=True)
                     if self._primary_approved:
                         self._is_streaming_active = True
+                    route_switched = True
 
                 if reply_ack is not None:
                     if from_http_relay and self._http_relay is not None:
@@ -1542,6 +1630,27 @@ class SenderWorker:
                         )
                     else:
                         sendto_dualstack(self.sock, reply_ack, addr[0], addr[1])
+                if self.dp.pake.confirmed and (evt == "pake_confirmed" or route_switched or not self._primary_route_locked_emitted):
+                    self._primary_route_locked_emitted = True
+                    if self.on_route_locked:
+                        if self._primary_route_kind == "direct" and self._target_ep:
+                            rip, rport = self._target_ep
+                            mode_tag = (
+                                "LAN Direto"
+                                if is_lan_address(rip)
+                                else ("IPv6 P2P Direto" if is_ipv6_address(rip) else "WAN P2P Direto")
+                            )
+                        elif self._primary_route_kind == "ws_relay":
+                            rip, rport = self.relay_addr or addr
+                            mode_tag = (
+                                "Blind Relay WSS"
+                                if (self._http_relay is not None and self._http_relay.transport_mode == "ws")
+                                else "Blind Relay HTTP"
+                            )
+                        else:
+                            rip, rport = self.relay_addr or addr
+                            mode_tag = "Blind Relay UDP"
+                        self.on_route_locked(rip, int(rport), mode_tag)
                 if evt == "pake_confirmed":
                     self._primary_last_seen = time.monotonic()
                     if self._primary_approved:

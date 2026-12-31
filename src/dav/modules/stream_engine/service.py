@@ -40,6 +40,7 @@ import numpy as np
 
 from src.dav.kernel.contracts import (
     EVENT_AUDIO_FRAME_RX,
+    EVENT_AUTH_REJECTED,
     EVENT_CLIENT_KEYBOARD_PROFILE,
     EVENT_GAMEPAD_ROSTER_CHANGED,
     EVENT_GAMEPAD_RUMBLE_ACK,
@@ -457,6 +458,7 @@ class StreamEngineService:
             on_file_status=_on_file_rx,
             on_shell_output=_on_shell_rx,
             on_input_echo=_on_echo_rx,
+            on_auth_rejected=lambda reason: self.bus.publish(EVENT_AUTH_REJECTED, reason),
         )
         receiver.start()
         self._receiver = receiver
@@ -849,6 +851,7 @@ class StreamEngineService:
         on_audio_ready: Optional[Callable[[int, int, bytes], None]] = None,
         routing_pin: str = "",
         on_peer_bye_http: Optional[Callable[[], None]] = None,
+        on_auth_rejected: Optional[Callable[[str], None]] = None,
     ) -> bool:
         self._user_frame_callback = on_frame_ready
         self._user_telemetry_callback = on_telemetry
@@ -958,6 +961,14 @@ class StreamEngineService:
                 {"input_rtt_ms": rtt_ms, "input_to_photon_ms": itp_ms},
             )
 
+        def _on_auth_rej_desk(reason: str) -> None:
+            self.bus.publish(EVENT_AUTH_REJECTED, reason)
+            if on_auth_rejected:
+                try:
+                    on_auth_rejected(reason)
+                except Exception:
+                    pass
+
         self._peer_remote_perms = WorkspacePermissions()
         receiver = ReceiverWorker(
             sock=sock,
@@ -981,6 +992,7 @@ class StreamEngineService:
             relay_canonical_host=relay_canonical_host,
             relay_slot_id=relay_slot_id,
             on_peer_bye_http=on_peer_bye_http,
+            on_auth_rejected=_on_auth_rej_desk,
         )
         receiver.set_gamepad_enabled(self._client_gamepad_enabled)
         receiver.start()

@@ -75,6 +75,59 @@ PUBLIC_STUN_SERVERS: List[Tuple[str, int]] = [
 # Supressao de re-pareamento para servidores Rendezvous legados que ignoram `since_index`
 _LEGACY_DEDUP_WINDOW_SEC = 60.0
 
+_VIRTUAL_IFACE_TOKENS = (
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "loopback",
+    "virtualbox",
+    "vbox",
+    "vmware",
+    "vmnet",
+    "wsl",
+    "vethernet",
+    "hyper-v",
+)
+_VIRTUAL_SUBNET_PREFIXES = ("172.17.", "172.18.", "192.168.56.", "169.254.")
+_OWN_IPS_CACHE_LOCK = threading.Lock()
+_OWN_IPS_CACHE: Optional[Tuple[frozenset[str], float]] = None
+_OWN_IPS_CACHE_TTL = 30.0
+
+
+def _get_own_local_ips(force_refresh: bool = False) -> frozenset[str]:
+    """Coleta todos os IPs locais nao-loopback vinculados a este host (evita auto-loopback VirtualBox)."""
+    global _OWN_IPS_CACHE
+    now = time.monotonic()
+    if not force_refresh:
+        with _OWN_IPS_CACHE_LOCK:
+            if _OWN_IPS_CACHE is not None and (now - _OWN_IPS_CACHE[1]) < _OWN_IPS_CACHE_TTL:
+                return _OWN_IPS_CACHE[0]
+
+    ips: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_UNSPEC, socket.SOCK_DGRAM):
+            ip_c = canonicalize_ip(str(info[4][0]))
+            if ip_c and ip_c not in ("127.0.0.1", "::1", "0.0.0.0", "::") and not ip_c.startswith("127."):
+                ips.add(ip_c)
+    except Exception:
+        pass
+    try:
+        import psutil
+        for addrs in psutil.net_if_addrs().values():
+            for snic in addrs:
+                if snic.family in (socket.AF_INET, socket.AF_INET6):
+                    ip_c = canonicalize_ip(str(snic.address))
+                    if ip_c and ip_c not in ("127.0.0.1", "::1", "0.0.0.0", "::") and not ip_c.startswith("127."):
+                        ips.add(ip_c)
+    except Exception:
+        pass
+
+    frozen = frozenset(ips)
+    with _OWN_IPS_CACHE_LOCK:
+        _OWN_IPS_CACHE = (frozen, now)
+    return frozen
+
 
 def get_local_ip() -> str:
     """Obtem o endereco IP local preferencial (IPv4 ou IPv6 Global se host for IPv6-only)."""
@@ -148,7 +201,7 @@ def get_local_candidates(local_port: int = 9000) -> List[Dict[str, object]]:
         candidates.append({"ip": clean, "port": int(local_port), "type": kind})
 
     primary_ip = get_local_ip()
-    if primary_ip and primary_ip not in ("127.0.0.1", "::1"):
+    if primary_ip and primary_ip not in ("127.0.0.1", "::1") and not primary_ip.startswith(_VIRTUAL_SUBNET_PREFIXES):
         _push(primary_ip, kind_override=_classify_private_ip(primary_ip) or "lan")
 
     primary_v6 = get_local_ipv6()
@@ -159,14 +212,14 @@ def get_local_candidates(local_port: int = 9000) -> List[Dict[str, object]]:
         import psutil
         for if_name, addrs in psutil.net_if_addrs().items():
             if_lower = if_name.lower()
-            if any(
-                skip in if_lower
-                for skip in ("docker", "br-", "veth", "virbr", "loopback", "virtualbox", "vbox", "vmware", "vmnet", "wsl")
-            ):
+            if any(skip in if_lower for skip in _VIRTUAL_IFACE_TOKENS):
                 continue
             for snic in addrs:
                 if snic.family in (socket.AF_INET, socket.AF_INET6):
-                    _push(snic.address)
+                    ip_c = canonicalize_ip(str(snic.address))
+                    if not is_ipv6_address(ip_c) and ip_c.startswith(_VIRTUAL_SUBNET_PREFIXES):
+                        continue
+                    _push(ip_c)
     except Exception:
         pass
 
@@ -362,10 +415,16 @@ def discover_socket_endpoint(
     }
 
 
-def build_peer_candidates(peer_info: dict, my_public_ip: Optional[str] = None) -> List[Tuple[str, int, str]]:
+def build_peer_candidates(
+    peer_info: dict,
+    my_public_ip: Optional[str] = None,
+    exclude_self_ips: bool = True,
+) -> List[Tuple[str, int, str]]:
     """
     Constroi lista ordenada e sem duplicatas de endpoints `(ip, porta, modo)` Dual-Stack:
     Overlay (v4/v6) -> LAN (v4/v6) -> IPv6 Global (direto sem CGNAT) -> WAN IPv4 -> Port Prediction.
+    Filtra IPs locais do proprio host (ex.: adaptador VirtualBox 192.168.56.1 compartilhado)
+    quando existem candidatos remotos validos, evitando auto-loopback no PAKE.
     """
     if not peer_info:
         return []
@@ -441,6 +500,13 @@ def build_peer_candidates(peer_info: dict, my_public_ip: Optional[str] = None) -
                         _add(peer_pub_ip, base_p - 1, "wan")
             except (TypeError, ValueError):
                 pass
+
+    if exclude_self_ips and len(ordered) > 1:
+        own_ips = _get_own_local_ips()
+        if own_ips:
+            filtered = [item for item in ordered if item[0] not in own_ips]
+            if filtered:
+                return filtered
 
     return ordered
 
@@ -585,6 +651,8 @@ class P2PChannelClient:
         except urllib.error.HTTPError as http_err:
             if http_err.code == 404:
                 return {"available": False}
+            if http_err.code == 426:
+                return {"available": False, "upgrade_required": True}
             if http_err.code == 429:
                 return {"available": False, "rate_limited": True}
             return {"available": False, "error": f"HTTP {http_err.code}"}

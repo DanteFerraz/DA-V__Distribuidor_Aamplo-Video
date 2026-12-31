@@ -13,6 +13,7 @@ com cabecalho de 32 bytes autenticado como AAD e janela anti-replay de 64 pacote
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import hmac
 import os
@@ -33,7 +34,11 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 MAGIC_PAKE_SYN = b"DAV_P2P_SYN2"     # 12B magic + 4B proto tag + 1B role + 16B nonce + 32B share = 65B (+16B cookie = 81B)
 MAGIC_PAKE_ACK = b"DAV_P2P_ACK2"     # + 16B confirm_mac = 81B
 MAGIC_PAKE_COOKIE = b"DAV_P2P_CK01"  # 12B magic + 16B client_nonce + 16B stateless cookie = 44B
+MAGIC_PAKE_REJECT = b"DAV_P2P_REJ1"  # 12B magic + 16B client_nonce + 1B reason_code = 29B
 PAKE_PROTOCOL_TAG = b"DAV5"          # Tag constante de protocolo (0 bits derivados do PIN -> elimina ataque offline)
+
+PAKE_REJECT_AUTH_FAILED = 1
+PAKE_REJECT_LOCKED_OUT = 2
 
 REKEY_MAX_PACKETS = 1 << 26          # 67.108.864 pacotes por epoca (longe do limite 2^32)
 REKEY_MAX_AGE_SEC = 1800.0           # 30 minutos por epoca
@@ -68,6 +73,19 @@ def _format_sas_code(sas_bytes: bytes) -> str:
     """Formata 6 caracteres legiveis (XXX-XXX) a partir de bytes derivados via HKDF."""
     chars = [_SAS_ALPHABET[b % len(_SAS_ALPHABET)] for b in sas_bytes[:6]]
     return f"{''.join(chars[:3])}-{''.join(chars[3:6])}"
+
+
+def build_pake_reject(client_nonce: bytes, reason_code: int = PAKE_REJECT_AUTH_FAILED) -> bytes:
+    """Constroi notificacao compacta (29B, anti-amplificacao) vinculada ao `client_nonce` rejeitado."""
+    nonce16 = bytes(client_nonce[:16]).ljust(16, b"\x00")
+    return MAGIC_PAKE_REJECT + nonce16 + bytes([int(reason_code) & 0xFF])
+
+
+def parse_pake_reject(data: bytes) -> Optional[Tuple[bytes, int]]:
+    """Decodifica pacote `DAV_P2P_REJ1` em `(client_nonce_16b, reason_code)`."""
+    if not data or len(data) != 29 or not data.startswith(MAGIC_PAKE_REJECT):
+        return None
+    return data[12:28], int(data[28])
 
 
 class PakeRateLimiter:
@@ -566,11 +584,26 @@ class PakeSession:
         self.max_failed_attempts: int = max(1, int(max_failed_attempts))
         self.lockout_sec: float = max(5.0, float(lockout_sec))
         self.lockout_until_mono: float = 0.0
+        self._failed_nonces: "collections.OrderedDict[bytes, float]" = collections.OrderedDict()
         self._lock = threading.Lock()
 
     @property
     def is_locked_out(self) -> bool:
         return time.monotonic() < self.lockout_until_mono
+
+    def has_failed_nonce(self, peer_nonce: bytes, now_mono: Optional[float] = None) -> bool:
+        """Retorna True se `peer_nonce` ja falhou autenticacao PAKE nos ultimos 60s."""
+        if not peer_nonce or len(peer_nonce) != 16:
+            return False
+        now_m = now_mono if now_mono is not None else time.monotonic()
+        with self._lock:
+            ts = self._failed_nonces.get(peer_nonce)
+            if ts is None:
+                return False
+            if (now_m - ts) > 60.0:
+                self._failed_nonces.pop(peer_nonce, None)
+                return False
+            return True
 
     def mark_valid_rx(self, now_mono: Optional[float] = None) -> None:
         """Registra trafego AEAD autenticado valido para blindar a sessao contra SYN2 espurio."""
@@ -662,12 +695,10 @@ class PakeSession:
         """
         Processa pacote MAGIC_PAKE_SYN ou MAGIC_PAKE_ACK recebido do peer.
         Retorna (valido, ack_para_responder, recem_confirmado).
-        Aplica lockout apos `max_failed_attempts` tentativas invalidas de ACK2.
+        Aplica lockout apos `max_failed_attempts` tentativas DISTINTAS (por `peer_nonce`)
+        invalidas de ACK2, evitando que retransmissoes multi-rota de 1 erro disparem lockout.
         """
         if not data:
-            return False, None, False
-
-        if time.monotonic() < self.lockout_until_mono:
             return False, None, False
 
         is_syn = data.startswith(MAGIC_PAKE_SYN) and len(data) in (65, 81)
@@ -682,6 +713,7 @@ class PakeSession:
         p_share = data[hdr_len + 21 : hdr_len + 53]
         p_conf = data[hdr_len + 53 : hdr_len + 69] if is_ack else None
 
+        # Descarta quadros do mesmo papel (ex.: auto-loopback VirtualBox) antes do lockout
         if p_tag != self.tag or p_role not in ("S", "R") or p_role == self.role:
             return False, None, False
 
@@ -690,8 +722,16 @@ class PakeSession:
             if now_m < self.lockout_until_mono:
                 return False, None, False
 
+            # Deduplicacao por peer_nonce: retransmissoes da mesma tentativa ja rejeitada
+            # nao reexecutam X25519 nem inflam failed_attempts
+            prev_fail_ts = self._failed_nonces.get(p_nonce)
+            if prev_fail_ts is not None:
+                if (now_m - prev_fail_ts) <= 60.0:
+                    return False, None, False
+                self._failed_nonces.pop(p_nonce, None)
+
             if self.peer_nonce != p_nonce or self.peer_share != p_share or self._derived is None:
-                # Blindagem contra SYN2/ACK2 espurios durante sessao ativa confirmada (ex: polls duplicados)
+                # Rejeita SYN2/ACK2 espurios durante sessao ativa confirmada (ex: polls duplicados)
                 if self.confirmed and self.peer_nonce is not None:
                     active_anchor = max(self.last_valid_rx_mono, self.confirmed_at_mono)
                     if (now_m - active_anchor) < 4.0:
@@ -704,6 +744,10 @@ class PakeSession:
             if is_ack and p_conf is not None and self._derived is not None:
                 expected_peer_conf = self._derived["conf_rx"] if self.role == "S" else self._derived["conf_tx"]
                 if not hmac.compare_digest(p_conf, expected_peer_conf):
+                    self._failed_nonces[p_nonce] = now_m
+                    self._failed_nonces.move_to_end(p_nonce)
+                    while len(self._failed_nonces) > 64:
+                        self._failed_nonces.popitem(last=False)
                     self.failed_attempts += 1
                     # Descarta estado derivado invalido para impedir sessao semiaberta
                     if not self.confirmed:
